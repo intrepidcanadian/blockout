@@ -6,11 +6,12 @@ import { store } from './store.js';
 import { toast } from './ui/kit.js';
 
 export const isGlb = (f) => /\.glb$/i.test(f?.name || '');
+export const isCutoutImage = (f) => /\.(png|webp)$/i.test(f?.name || '');
 export const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
 /** Why a dropped file is not a model, for a toast. */
 export const notGlbNote = (files) => ([...files].some((f) => /\.gltf$/i.test(f.name))
   ? 'Export the model as a single .glb (a .gltf keeps its data in separate files)'
-  : 'Drop a .glb model here');
+  : 'Drop a .glb model, or a transparent .png / .webp to add as a cutout');
 
 /** Upload a GLB. Resolves with the server's answer: { file, name, height, clips, ... }; throws with its error. */
 export async function uploadModel(f) {
@@ -35,6 +36,25 @@ export async function importModels(files, at) {
     last = r.id;
     x += 1.5;
     if (up.height != null && (up.height > 200 || up.height < 0.02)) toast(`${f.name} is ${up.height} m tall as authored: probably not in metres. Ask your agent to scale it to its real height.`, { ms: 7000 });
+  }
+  if (last) store.set({ selection: last });
+  return last;
+}
+
+/** Upload transparent images and add each as a cutout (1.8 m tall: the agent or the user sizes it), side by side
+ *  along x from a point, then select the last one. "canvas import" does the same and reads measured heights. */
+export async function importCutouts(files, at) {
+  let last = null, x = at.x;
+  for (const f of files) {
+    const up = await fetch(`/api/cutout?name=${encodeURIComponent(f.name)}`, { method: 'POST', body: f })
+      .then((r) => r.json()).catch((e) => ({ ok: false, error: e.message }));
+    if (!up.ok) { toast(up.error || `could not upload ${f.name}`, { kind: 'error', ms: 6000 }); continue; }
+    const h = 1.8, w = h * up.aspect;
+    if (last) x += w / 2;
+    const [r] = await store.op({ op: 'add', type: 'cutout', name: slug(f.name.replace(/\.(png|webp)$/i, '')), file: up.file, aspect: up.aspect, h, position: [r3(x), r3(at.y), r3(at.z)] }, `import ${f.name}`).catch(() => [null]);
+    if (!r) continue;
+    last = r.id;
+    x += w / 2 + 0.5;
   }
   if (last) store.set({ selection: last });
   return last;

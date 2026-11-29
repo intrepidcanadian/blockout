@@ -14,7 +14,7 @@ import { normalizeAsk, answerAsk } from '../core/ask.js';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import os from 'node:os';
-import { applyOps, createDoc, migrate, describe, shotList, AUDIO_FILE, MODEL_FILE } from '../core/doc.js';
+import { applyOps, createDoc, migrate, describe, shotList, AUDIO_FILE, MODEL_FILE, CUTOUT_FILE } from '../core/doc.js';
 import crypto from 'node:crypto';
 import { dataDir } from './paths.mjs';
 import { saveSecret, listSecrets } from './secrets.mjs';
@@ -78,6 +78,20 @@ export function glbInfo(buf) {
   return { clips, height: top == null ? null : Math.round(top * 1000) / 1000, meshes: (j.meshes || []).length, skins: (j.skins || []).length };
 }
 
+/** Pixel size of a PNG or WebP image, read from its header; null if it is neither. */
+export function imageSize(buf) {
+  if (buf.length >= 24 && buf.readUInt32BE(0) === 0x89504e47 && buf.toString('latin1', 12, 16) === 'IHDR') {
+    return { type: 'png', width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  }
+  if (buf.length >= 30 && buf.toString('latin1', 0, 4) === 'RIFF' && buf.toString('latin1', 8, 12) === 'WEBP') {
+    const kind = buf.toString('latin1', 12, 16);
+    if (kind === 'VP8X') return { type: 'webp', width: 1 + buf.readUIntLE(24, 3), height: 1 + buf.readUIntLE(27, 3) };
+    if (kind === 'VP8L') { const b = buf.readUInt32LE(21); return { type: 'webp', width: 1 + (b & 0x3fff), height: 1 + ((b >> 14) & 0x3fff) }; }
+    if (kind === 'VP8 ') return { type: 'webp', width: buf.readUInt16LE(26) & 0x3fff, height: buf.readUInt16LE(28) & 0x3fff };
+  }
+  return null;
+}
+
 export function startServer({ port = 5317, host = '127.0.0.1', scene, quiet = false } = {}) {
   const scenePath = path.resolve(scene || process.env.CANVAS_SCENE || path.join(dataDir(), 'scenes', 'scene.json'));
   const workDir = path.join(path.dirname(scenePath), '.canvas');
@@ -86,6 +100,7 @@ export function startServer({ port = 5317, host = '127.0.0.1', scene, quiet = fa
   const uploadsDir = path.join(workDir, 'uploads');
   const audioDir = path.join(path.dirname(scenePath), 'audio'); // the timeline's audio tracks, shared by every save
   const modelsDir = path.join(path.dirname(scenePath), 'models'); // imported GLBs (model objects), shared by every save
+  const cutoutsDir = path.join(path.dirname(scenePath), 'cutouts'); // cut-out images (cutout objects), shared by every save
   fs.mkdirSync(workDir, { recursive: true });
   fs.mkdirSync(exportsDir, { recursive: true });
   const inboxPath = path.join(workDir, 'inbox.jsonl');
@@ -383,6 +398,7 @@ export function startServer({ port = 5317, host = '127.0.0.1', scene, quiet = fa
     ['/uploads/', uploadsDir],
     ['/audio/', audioDir],
     ['/models/', modelsDir],
+    ['/cutouts/', cutoutsDir],
     ['/', path.join(ROOT, 'app')],
   ];
 
@@ -549,6 +565,24 @@ export function startServer({ port = 5317, host = '127.0.0.1', scene, quiet = fa
       fs.mkdirSync(modelsDir, { recursive: true });
       fs.writeFileSync(path.join(modelsDir, file), body);
       json(res, 200, { ok: true, file, name: orig, path: path.join(modelsDir, file), url: `/models/${file}`, bytes: body.length, ...info });
+    },
+
+    // A transparent PNG or WebP for a cutout object: saved under the scene folder's cutouts/ by a name made from the
+    // file's name and content (the same file twice reuses it). The caller then adds it with
+    // { op: 'add', type: 'cutout', file, aspect, h }.
+    'POST /api/cutout': async (req, res, url) => {
+      const orig = path.basename(url.searchParams.get('name') || 'cutout.png');
+      const body = await readBody(req, 100 * 1024 * 1024);
+      if (!body.length) return json(res, 400, { ok: false, error: 'empty image file' });
+      const size = imageSize(body);
+      if (!size || !size.width || !size.height) return json(res, 400, { ok: false, error: 'not a PNG or WebP image (a cutout needs one with a transparent background)' });
+      const stem = orig.slice(0, orig.length - path.extname(orig).length).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'cutout';
+      const file = `${stem}-${crypto.createHash('sha1').update(body).digest('hex').slice(0, 8)}.${size.type}`;
+      if (!CUTOUT_FILE.test(file)) return json(res, 400, { ok: false, error: `bad cutout name "${file}"` });
+      fs.mkdirSync(cutoutsDir, { recursive: true });
+      fs.writeFileSync(path.join(cutoutsDir, file), body);
+      json(res, 200, { ok: true, file, name: orig, path: path.join(cutoutsDir, file), url: `/cutouts/${file}`, bytes: body.length,
+        width: size.width, height: size.height, aspect: Math.round((size.width / size.height) * 1000) / 1000 });
     },
 
     // ----- prompts: canvas -> agent -----

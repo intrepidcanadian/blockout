@@ -51,6 +51,8 @@ export const BUILDERS = {
   // An imported GLB: the object itself is an empty mesh (it carries the transform, gizmo and moves); the
   // viewport loads the file and puts it inside (Viewport._loadModel).
   model: () => new THREE.BufferGeometry(),
+  // A cut-out image: also an empty mesh; the viewport puts the picture on a card inside it (Viewport._loadCutout).
+  cutout: () => new THREE.BufferGeometry(),
 };
 
 export function buildGeometry(type, params) {

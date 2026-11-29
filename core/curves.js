@@ -353,3 +353,40 @@ export function sampleObject(obj, timeline, t) {
   const s = bezier(resolveEase(a.ease), clamp((tt - a.t) / Math.max(1e-6, b.t - a.t), 0, 1));
   return { position: lerp3(a.position, b.position, s), rotation: lerp3(a.rotation, b.rotation, s), scale: lerp3(a.scale, b.scale, s) };
 }
+
+/**
+ * A person's body at time t, from its pose track (obj.poses = [{ t, pose, joints?, ease, cycle? }], action time,
+ * sorted): a weighted list of [{ pose, joints, mirror, w }] for the app to blend joint by joint. A key with a cycle
+ * (seconds for a full cycle) alternates its pose with its mirror image (the left and right sides swapped), so a
+ * run pose becomes a run, until the next key, which it blends into over the last quarter second. Between plain keys
+ * the body blends from one pose to the next along the key's ease. Without keys: the object's own pose.
+ */
+/** The passing pose of a stride: between a step and its mirror image the body passes over the front foot. */
+export const CYCLE_PASS = { run: 'run-pass', walk: 'walk-pass' };
+
+export function samplePoses(obj, timeline, t) {
+  const keys = obj.poses;
+  if (!keys?.length) return [{ pose: obj.params?.pose || 'stand', joints: obj.params?.joints || null, mirror: false, w: 1 }];
+  const tt = remapTime(timeline, t) + (timeline.start || 0);
+  const at = (k, time) => {
+    const one = { pose: k.pose, joints: k.joints || null };
+    if (!k.cycle) return [{ ...one, mirror: false, w: 1 }];
+    const phase = (((time - k.t) / k.cycle) % 1 + 1) % 1;
+    const pass = CYCLE_PASS[k.pose];
+    if (!pass) { const m = (1 - Math.cos(2 * Math.PI * phase)) / 2; return [{ ...one, mirror: false, w: 1 - m }, { ...one, mirror: true, w: m }]; }
+    // a stride: the pose, the passing pose (over the front foot), the pose's mirror image, the passing pose's mirror
+    const steps = [{ ...one, mirror: false }, { pose: pass, joints: one.joints, mirror: false }, { ...one, mirror: true }, { pose: pass, joints: one.joints, mirror: true }];
+    const q = phase * 4, i = Math.floor(q) % 4, u = (1 - Math.cos(Math.PI * (q - Math.floor(q)))) / 2;
+    return [{ ...steps[i], w: 1 - u }, { ...steps[(i + 1) % 4], w: u }].filter((e) => e.w > 1e-6);
+  };
+  const mix = (A, B, s) => [...A.map((e) => ({ ...e, w: e.w * (1 - s) })), ...B.map((e) => ({ ...e, w: e.w * s }))].filter((e) => e.w > 1e-6);
+  if (tt <= keys[0].t) return at(keys[0], keys[0].t);
+  let i = 0;
+  while (i < keys.length - 1 && tt >= keys[i + 1].t) i++;
+  const a = keys[i], b = keys[i + 1];
+  if (!b) return at(a, tt);
+  const ease = resolveEase(a.ease);
+  if (!a.cycle) return mix(at(a, a.t), at(b, b.t), bezier(ease, clamp((tt - a.t) / Math.max(1e-6, b.t - a.t), 0, 1)));
+  const blend = Math.min(0.25, (b.t - a.t) / 2), u = (tt - (b.t - blend)) / blend;
+  return u <= 0 ? at(a, tt) : mix(at(a, tt), at(b, b.t), bezier(ease, clamp(u, 0, 1)));
+}

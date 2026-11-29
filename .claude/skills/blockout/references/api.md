@@ -55,6 +55,9 @@ Send one op or an array (applied atomically: all or nothing, one undo step).
 | `anim.move` | `id`, `to?` [x,y,z] or `by?`, `rotation?` or `turn?`, `scale?`, `at?` (start s, default 0), `over?` (s, default 1), `ease?`. Starts from where the object is at `at` | `{ id, from, to, keys }` |
 | `anim.key` | `id`, `t`, `position?`, `rotation?`, `scale?`, `ease?`. Missing fields keep where it is at `t`; a key already at `t` is replaced | `{ id, t, keys }` |
 | `anim.remove` | `id`, `t?` (omit to remove all of its animation) | `{ id, keys }` |
+| `pose.action` | `id` (a person), `action` (walk run charge punch strike fire hit fall jump cheer; `canvas actions`), `at?` (shot time, default 0), `over?` (s; travelling actions default to distance / speed), `to?` / `by?` (walk, run, charge: where it goes, facing that way; hit / fall: overrides the knock-back), `speed?` (m/s), `then?` (the pose it ends in), `height?` (jump, m). Writes pose keys over [at, at + over], replacing any there, plus the move for actions that travel, knock back or leap | `{ id, action, from, to, poses, end?, facing? }` |
+| `pose.key` | `id`, `t`, `pose`, `joints?`, `ease?`, `cycle?` (s per full cycle: alternates the pose with its mirror image until the next key; run and walk stride through a passing pose) | `{ id, t, poses }` |
+| `pose.remove` | `id`, `t?` (omit to remove the whole pose track) | `{ id, poses }` |
 | `key.add` | `t`, `position`, `target`, `fov?`, `roll?`, `ease?`. A key already at `t` is updated instead | `{ id, replaced? }` |
 | `key.update` | `id` or `index` (by time order), any key field. `path`: a type name, an object, or `"smooth"` to clear. `shudder`: `{ jerks (1–60), amount (% of the move each jerk pulls back, 0–50), shape (jerk, wobble, stutter), over (even, fade, build), from?, to? (0–1: only that section of the segment) }` makes the camera judder back and forth along the segment after the key, on top of its ease; partial settings keep the rest, `"off"` removes it | `{ id }` |
 | `key.easeAll` | `ease` or `from` (a key id), `cuts?` (also overwrite holds), `allShots?` (every shot, not just the active one) | `{ updated, shots, ease }` |
@@ -91,8 +94,9 @@ shot's timeline without switching (CLI: `--shot <id>`). `anim.*` times are shot 
 | ramp | w 1, h 1, d 2 (rises toward −z) | w,h,d |
 | stairs | w 1, h 1, d 1.5, steps 6 (rise toward −z) | w,h,d |
 | arch | w 2, h 2.5, d 0.5, t 0.4 (doorway, wall thickness t) | w,h,d |
-| person | body male\|female\|child (default male), h = standing height (default 1.8 / 1.65 / 1.3 by body), detail high\|low (unset: env.people), pose (default stand; `canvas poses` lists them: walk run sit sit-floor crouch kneel lie lean point wave arms-crossed hands-on-hips reach-up phone), joints `{"kneeL": 90, "shoulderR": [80, 0, 10]}` (degrees, on top of the pose; CLI `--joints "kneeL=90 shoulderR=80,0,10"`). A posed person is always the mannequin; its lowest point is on its pivot, hips over it; faces +z | h |
+| person | body male\|female\|child (default male), h = standing height (default 1.8 / 1.65 / 1.3 by body), detail high\|low (unset: env.people), pose (default stand; `canvas poses` lists them: walk run sit sit-floor crouch kneel lie lean point wave arms-crossed hands-on-hips reach-up phone, and the action poses ready wind-up punch overhead slash aim hit stagger cheer jump run-pass walk-pass), joints `{"kneeL": 90, "shoulderR": [80, 0, 10]}` (degrees, on top of the pose; CLI `--joints "kneeL=90 shoulderR=80,0,10"`). look (a `.png`/`.webp` in `cutouts/`: who it stands for; CLI `--look <image | cutout id>` uploads it; shown over its head in the canvas, never in exports, and listed under "cast" in `canvas brief` for the render). A posed person is always the mannequin; its lowest point is on its pivot, hips over it; faces +z. Its pose track (`poses: [{ t, pose, joints?, ease, cycle? }]`, action time) moves it from pose to pose: see `pose.action` | h |
 | model | file (a `.glb` in the scene's `models/`, from `canvas import`), offset 0 (action time where its first clip starts), speed 1, length and h (clip seconds and height, measured at upload; descriptive). Size it with `scale` | — |
+| cutout | file (a `.png`/`.webp` in the scene's `cutouts/`, from `canvas import`), h 1.8 (height, m), aspect 1 (width / height, measured at upload), face camera\|fixed (camera: the card turns about its vertical axis to face whichever camera renders it; fixed: faces +z). views (other sides of the same subject: `[{ file, angle, aspect }]`, angle = the camera's bearing from its front, 90 its left side, −90 its right, 180 its back; `file` is the front): a camera-facing card shows the picture, or mirror image of one, taken nearest the side the camera sees, so an orbit goes round it. `canvas views <id> back.png@180 …` sets them; importing one player view brings their others from the manifest. A picture on a card standing on its pivot, unlit, casting a shadow in its shape. Mirror with `scale: [-1, 1, 1]` | h |
 
 ### Eases
 
@@ -127,6 +131,12 @@ shot A's last (hold) key.
 `export [--fps] [--width --height] [--grid on|off] [--name]` (the whole timeline, every shot in order in one mp4,
 with the audio track mixed in; `--shot <id>` for one shot); `snapshot`, `storyboard` and `export` take `--shot <id>`,
 `audio --beats [--json]` and `audio --fit` (the tab decodes the file).
+
+`canvas import <file.png|file.webp|folder> [--h m] [--face camera|fixed] [--name n] [--pos x,y,z] [--rot x,y,z] [--scale s]`
+uploads transparent images (`POST /api/cutout`, which answers `{ file, width, height, aspect }`) and adds each as a `cutout`.
+`--h` defaults to the height measured by `tools/cutouts.py` (its `manifest.json` beside the image or up to two folders up),
+else 1.8; a flyer's measured `lift` raises it above `--pos`. A folder adds every image in it side by side along x. An
+image dropped on the canvas is added the same way at 1.8 m where the camera is focused.
 
 `canvas import <file.glb> [--name n] [--pos x,y,z] [--rot x,y,z] [--scale s] [--offset s] [--speed v] [--fit]` uploads a GLB
 (`POST /api/model`) and adds it as a `model` object, drawn with its own materials. Its first animation clip plays on the

@@ -259,6 +259,48 @@ export const POSES = {
   'hands-on-hips': { shoulderL: [-10, 45, -90], elbowL: 110, wristL: [0, -15], shoulderR: [-10, 45, -90], elbowR: 110, wristR: [0, -15] },
   'reach-up': { neck: -24, shoulderL: [168, 6], shoulderR: [168, 6], elbowL: 6, elbowR: 6 },
   phone: { neck: [6, -8], shoulderR: [60, 20, -20], elbowR: 155, wristR: [0, -10] },
+  'run-pass': {
+    spine: 12, neck: -8, hipL: 2, kneeL: 22, ankleL: 8, hipR: 30, kneeR: 120, ankleR: -25,
+    shoulderL: [5, 8], elbowL: 95, shoulderR: [5, 8], elbowR: 95,
+  },
+  'walk-pass': { hipL: 0, kneeL: 4, hipR: 8, kneeR: 38, ankleR: -6, shoulderL: 0, elbowL: 15, shoulderR: 0, elbowR: 15 },
+  ready: {
+    spine: 8, neck: -6, hipL: [25, 6], kneeL: 30, hipR: [-10, 6], kneeR: 35, ankleR: -10,
+    shoulderL: [55, 15], elbowL: 110, shoulderR: [45, 15], elbowR: 120,
+  },
+  'wind-up': {
+    spine: [6, 0, -30], neck: [0, 0, 20], hipL: [25, 6], kneeL: 25, hipR: [-10, 4], kneeR: 20,
+    shoulderL: [60, 10], elbowL: 90, shoulderR: [-30, 25], elbowR: 120,
+  },
+  punch: {
+    spine: [12, 0, 30], neck: [-8, 0, -20], hipL: [35, 6], kneeL: 35, hipR: [-20, 4], kneeR: 15, ankleR: -20,
+    shoulderL: [30, 10], elbowL: 110, shoulderR: [90, 5], elbowR: 5,
+  },
+  overhead: {
+    spine: [-8, 0, -15], neck: -6, hipL: [20, 6], kneeL: 20, hipR: [-8, 4], kneeR: 10,
+    shoulderL: [40, 10], elbowL: 60, shoulderR: [170, 10], elbowR: 40,
+  },
+  slash: {
+    spine: [30, 0, 25], neck: [-10, 0, -15], hipL: [40, 6], kneeL: 45, hipR: [-15, 4], kneeR: 20, ankleR: -15,
+    shoulderL: [-10, 20], elbowL: 30, shoulderR: [40, -10], elbowR: 15,
+  },
+  aim: {
+    spine: [4, 0, -10], neck: [6, 0, 6], hipL: [12, 6], kneeL: 12, hipR: [-6, 8], kneeR: 6,
+    shoulderL: [80, -15], elbowL: 30, shoulderR: [70, 35], elbowR: 110,
+  },
+  hit: {
+    body: -10, spine: -25, neck: -30, hipL: [30, 8], kneeL: 40, hipR: [-5, 6], kneeR: 10,
+    shoulderL: [60, 40], elbowL: 30, shoulderR: [70, 35], elbowR: 25,
+  },
+  stagger: {
+    body: 10, spine: 20, neck: 10, hipL: [35, 8], kneeL: 50, hipR: [-15, 6], kneeR: 25,
+    shoulderL: [20, 30], elbowL: 40, shoulderR: [-10, 25], elbowR: 30,
+  },
+  cheer: { neck: -15, spine: [-4, 0, 8], shoulderR: [165, 12], elbowR: 20, shoulderL: [60, 30], elbowL: 115 },
+  jump: {
+    spine: 10, hipL: [70, 8], kneeL: 100, ankleL: -30, hipR: [50, 8], kneeR: 110, ankleR: -30,
+    shoulderL: [120, 25], elbowL: 40, shoulderR: [120, 25], elbowR: 40,
+  },
 };
 
 const DEG = Math.PI / 180;
@@ -284,6 +326,31 @@ function turnOf(bone, v, s) {
 /** The joints of a pose with any overrides, as { joint: [a, b, c] }. Unknown poses stand. */
 export function poseJoints(pose, joints) {
   return { ...(POSES[pose] || {}), ...(joints || {}) };
+}
+
+/** A pose's mirror image: the sides swapped, and the trunk's lean and turn reversed. */
+export function mirrorJoints(j) {
+  const out = {};
+  for (const [k, v] of Object.entries(j)) {
+    const side = k.match(/^(.+)([LR])$/);
+    if (side) out[side[1] + (side[2] === 'L' ? 'R' : 'L')] = v;
+    else { const [a, b, c] = triple(v); out[k] = [a, -b, -c]; }
+  }
+  return out;
+}
+
+/** Blend weighted poses ([{ pose, joints, mirror, w }], from samplePoses) into one set of joint angles. */
+export function blendPoses(list) {
+  if (list.length === 1 && !list[0].mirror) return poseJoints(list[0].pose, list[0].joints);
+  const out = {};
+  for (const { pose, joints, mirror, w } of list) {
+    const j = poseJoints(pose, joints);
+    for (const [k, v] of Object.entries(mirror ? mirrorJoints(j) : j)) {
+      const t = triple(v), o = (out[k] ??= [0, 0, 0]);
+      o[0] += t[0] * w; o[1] += t[1] * w; o[2] += t[2] * w;
+    }
+  }
+  return out;
 }
 
 function assemble(B, parts, angles) {
@@ -343,4 +410,23 @@ export function mannequin(body, pose = 'stand', joints = null) {
   g.setAttribute('position', new THREE.BufferAttribute(arr, 3));
   g.setIndex(idx);
   return (CACHE[key] = g);
+}
+
+/**
+ * Pose a mannequin into an existing geometry (one made by mannequin() for the same body, scaled by H), every
+ * frame of an action: no new geometry, no cache. angles is { joint: [a, b, c] } (blendPoses).
+ */
+export function poseInto(geometry, body, angles, H) {
+  const b = BODIES[body] ? body : 'male', B = BODIES[b], parts = (PARTS[b] ??= buildParts(B));
+  const rest = (PARTS[`${b}:range`] ??= yRange(assemble(B, parts, {}).pos));
+  const { pos } = assemble(B, parts, angles);
+  const attr = geometry.attributes.position;
+  if (!attr || attr.array.length !== pos.length) return false;
+  const [lo] = yRange(pos), k = H / (rest[1] - rest[0]);
+  for (let i = 0; i < pos.length; i++) attr.array[i] = (pos[i] - (i % 3 === 1 ? lo : 0)) * k;
+  attr.needsUpdate = true;
+  geometry.computeVertexNormals();
+  geometry.computeBoundingBox();
+  geometry.computeBoundingSphere();
+  return true;
 }

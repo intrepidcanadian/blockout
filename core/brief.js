@@ -223,7 +223,24 @@ export function shotBrief(doc, ref) {
     if (hi > lo) Object.assign(audio, { from: r2(lo - start), to: r2(hi - start), fileFrom: r2(lo - off), fileTo: r2(hi - off) });
     else audio.silent = true; // none of the track falls inside this shot
   }
-  return { shot, start: keys.length ? frame(keys[0], 0) : null, segments, objects, audio };
+  // What people do while the shot runs (their pose keys, action time): one line each, in shot time.
+  const people = [];
+  for (const o of doc.objects || []) {
+    if (o.type !== 'person' || !o.poses?.length) continue;
+    const ks = o.poses, steps = [];
+    for (let i = 0; i < ks.length; i++) {
+      const from = ks[i].t, to = ks[i + 1]?.t ?? Infinity;
+      if (to <= start || from >= start + dur) continue;
+      const label = ks[i].cycle ? `${ks[i].pose === 'walk' ? 'walking' : ks[i].pose === 'run' ? (ks[i].joints ? 'charging' : 'running') : `${ks[i].pose} (repeated)`}` : ks[i].pose;
+      if (steps.at(-1)?.what === label) continue;
+      steps.push({ at: r2(unmapTime(tl, Math.max(0, from - start))), what: label });
+    }
+    if (steps.length) people.push({ id: o.id, note: o.note || undefined, look: o.params.look || undefined, steps });
+  }
+  // Who is who: people standing in for a character (look: a cutout image) and the cutouts themselves.
+  const cast = (doc.objects || []).filter((o) => (o.type === 'person' && o.params.look) || o.type === 'cutout')
+    .map((o) => ({ id: o.id, type: o.type, file: o.type === 'cutout' ? o.params.file : o.params.look, note: o.note || undefined }));
+  return { shot, start: keys.length ? frame(keys[0], 0) : null, segments, objects, people, cast, audio };
 }
 
 const secs = (v) => v.toFixed(2);
@@ -245,6 +262,8 @@ export function briefText(b, beats = null, at = 0) {
     lines.push(`${secs(g.from)}–${secs(g.to)}s  ${g.text}${extra.length ? ` [${extra.join(', ')}]` : ''}${g.end && g.kind !== 'hold' ? `  → ${g.end.text}` : ''}`);
   }
   if (b.objects.length) lines.push('objects moving:', ...b.objects.map((o) => `  ${o.id}${o.note ? ` (${o.note})` : ''} ${secs(o.from)}–${secs(o.to)}s: ${[o.moved ? `moves ${o.moved} m` : '', o.turned ? `turns ${Math.abs(o.turned)}°` : ''].filter(Boolean).join(', ')}`));
+  if (b.people?.length) lines.push('people in action:', ...b.people.map((p) => `  ${p.id}${p.note ? ` (${p.note})` : ''}: ${p.steps.map((x) => `${secs(x.at)}s ${x.what}`).join(', ')}`));
+  if (b.cast?.length) lines.push('cast (reference images, in the scene folder\'s cutouts/):', ...b.cast.map((c) => `  ${c.id}${c.type === 'person' ? ' (mannequin)' : ''}: cutouts/${c.file}${c.note ? ` — ${c.note}` : ''}`));
   if (b.audio) {
     const a = b.audio;
     lines.push(a.silent ? `audio: ${a.name || a.file} does not play during this shot`

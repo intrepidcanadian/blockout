@@ -19,10 +19,11 @@ export const PRIMITIVES = {
   stairs: { params: { w: 1, h: 1, d: 1.5, steps: 6 }, size: ['w', 'h', 'd'], about: 'staircase rising toward −z' },
   arch: { params: { w: 2, h: 2.5, d: 0.5, t: 0.4 }, size: ['w', 'h', 'd'], about: 'doorway / arch, t = wall thickness' },
   person: {
-    params: { h: null, body: 'male', detail: null, pose: 'stand', joints: null }, size: ['h'],
+    params: { h: null, body: 'male', detail: null, pose: 'stand', joints: null, look: null }, size: ['h'],
     choices: { body: ['male', 'female', 'child'], detail: ['high', 'low'], pose: null /* PERSON_POSES, set below */ },
+    strings: { look: /^[a-z0-9][a-z0-9._-]*\.(png|webp)$/i }, folder: 'cutouts', ext: '.png or .webp',
     check: { joints: (v) => normJoints(v) },
-    about: 'human figure facing +z; body male|female|child, h (standing height) defaults to 1.8 / 1.65 / 1.3 m; detail high|low (unset: the scene\'s env.people); pose (see canvas poses); joints {jointName: degrees} on top of the pose',
+    about: 'human figure facing +z; body male|female|child, h (standing height) defaults to 1.8 / 1.65 / 1.3 m; detail high|low (unset: the scene\'s env.people); pose (see canvas poses); joints {jointName: degrees} on top of the pose; look: a cutout image in cutouts/ of who it stands for (the render takes it as a reference image)',
   },
   // An imported GLB (uploaded with "canvas import"), drawn as it comes with its own materials. Its first
   // animation clip plays on the shared action time: offset is the action time where the clip starts, speed its
@@ -31,8 +32,38 @@ export const PRIMITIVES = {
   model: {
     params: { file: null, offset: 0, speed: 1, length: null, h: null }, size: [], strings: { file: /^[a-z0-9][a-z0-9._-]*\.glb$/i },
     about: 'imported GLB (canvas import <file>); its animation plays on the action time from offset, at speed',
+    folder: 'models', ext: '.glb',
+  },
+  // A cut-out image (a transparent PNG of a player, creature or vehicle, uploaded with "canvas import") on a card
+  // standing on its pivot: h tall, h × aspect wide (aspect is width / height, measured at upload). face 'camera'
+  // turns the card about its vertical axis to face whichever camera is looking (a billboard); 'fixed' leaves it
+  // facing +z like any other object. Mirror it with a negative x scale. views: more pictures of the same subject from
+  // other sides ([{ file, angle, aspect }]; angle is the camera's bearing from the subject's front, + toward its left:
+  // 90 its left side, 180 its back); file is the front (0). A billboard shows whichever picture, or mirror image of
+  // one, was taken nearest the way the camera sees the subject, so an orbit round a player goes round them.
+  cutout: {
+    params: { file: null, h: 1.8, aspect: 1, face: 'camera', views: null }, size: ['h'],
+    strings: { file: /^[a-z0-9][a-z0-9._-]*\.(png|webp)$/i }, choices: { face: ['camera', 'fixed'] },
+    check: { views: (v) => normViews(v) },
+    about: 'cut-out image card (canvas import <file.png>), h tall, standing on its pivot; face camera (billboard) or fixed (faces +z); views [{file, angle, aspect}] (canvas views) swap the picture as the camera goes round it',
+    folder: 'cutouts', ext: '.png or .webp',
   },
 };
+
+// Image files a cutout can show (a plain file name inside the scene folder's cutouts/).
+export const CUTOUT_FILE = PRIMITIVES.cutout.strings.file;
+
+function normViews(v) {
+  if (v == null || (Array.isArray(v) && !v.length)) return null;
+  if (!Array.isArray(v)) throw new Error('cutout.views must be a list like [{ "file": "ret-back.png", "angle": 180, "aspect": 0.4 }]');
+  return v.map((x, i) => {
+    if (!x || typeof x.file !== 'string' || !CUTOUT_FILE.test(x.file) || x.file.includes('..')) throw new Error(`cutout.views[${i}].file must be a file name in the scene's cutouts/ folder (.png or .webp)`);
+    if (!Number.isFinite(x.angle)) throw new Error(`cutout.views[${i}].angle must be degrees: the camera's bearing from the front (90 its left side, 180 its back)`);
+    if (!(x.aspect > 0)) throw new Error(`cutout.views[${i}].aspect must be width / height, above 0`);
+    const a = round((((x.angle + 180) % 360) + 360) % 360 - 180);
+    return { file: x.file, angle: a === -180 ? 180 : a, aspect: round(x.aspect) };
+  });
+}
 
 // Model files the scene can hold (a plain file name inside the scene folder's models/).
 export const MODEL_FILE = PRIMITIVES.model.strings.file;
@@ -63,6 +94,19 @@ export const PERSON_POSES = {
   'hands-on-hips': { top: 1, about: 'standing, hands on hips' },
   'reach-up': { top: 1, about: 'both arms up overhead, looking up' },
   phone: { top: 1, about: 'right hand to the ear, as on a phone call' },
+  'run-pass': { top: 1, about: 'mid-stride of a run: over the left foot, the right knee swinging through high' },
+  'walk-pass': { top: 1.01, about: 'mid-stride of a walk: over the left foot, the right foot swinging through' },
+  // action poses, mostly met as steps of an action (pose.action) but usable on their own
+  ready: { top: 0.98, about: 'fighting stance: knees bent, fists up, left foot forward' },
+  'wind-up': { top: 1, about: 'cocked to strike: chest turned right, right fist drawn back' },
+  punch: { top: 1, about: 'right fist thrown straight ahead, lunging onto the left foot' },
+  overhead: { top: 1.2, about: 'right arm raised high behind the head, ready to bring a blade or club down' },
+  slash: { top: 0.97, about: 'follow-through of a downward strike: right arm swept down across, leaning in' },
+  aim: { top: 1, about: 'aiming a rifle: right hand at the shoulder, left arm forward under the barrel' },
+  hit: { top: 1, about: 'struck from the front: thrown back at the chest, head back, arms flung forward' },
+  stagger: { top: 0.93, about: 'reeling, bent over, knees buckling' },
+  cheer: { top: 1.23, about: 'celebrating: right fist punched up high, left fist pumped at the chest' },
+  jump: { top: 0.96, about: 'in the air: knees tucked, arms swung up (raise it with a move: the pose alone stays on the ground)' },
 };
 PRIMITIVES.person.choices.pose = Object.keys(PERSON_POSES);
 
@@ -86,6 +130,56 @@ function normJoints(v) {
   }
   return Object.keys(out).length ? out : null;
 }
+
+// ----- person pose track: obj.poses = [{ t, pose, joints?, ease, cycle? }], action time, sorted by t -----
+// A key sets the body from its time on; the body blends to the next key along the key's ease. cycle (seconds for a
+// full cycle: two steps of a run) alternates the pose with its mirror image until the next key. Drawn by the app
+// (samplePoses in core/curves.js); a person with keys is always the jointed mannequin.
+function normPoseKey(k) {
+  if (!Number.isFinite(k.t) || k.t < 0) throw new Error('a pose key needs a time t ≥ 0 in seconds');
+  const pose = k.pose ?? 'stand';
+  if (!PERSON_POSES[pose]) throw new Error(`no pose "${pose}" (poses: ${Object.keys(PERSON_POSES).join(', ')})`);
+  const ease = k.ease ?? 'easeInOut';
+  resolveEase(ease);
+  const out = { t: round(k.t), pose, ease };
+  const joints = normJoints(k.joints);
+  if (joints) out.joints = joints;
+  if (k.cycle != null && k.cycle !== 0) {
+    if (!(k.cycle >= 0.2 && k.cycle <= 10)) throw new Error('cycle is the seconds for a full cycle (two steps): 0.2–10, or 0 for none');
+    out.cycle = round(k.cycle);
+  }
+  return out;
+}
+
+/** Put pose keys (shot time) on a person, replacing any of its keys within [from, to] (shot time). */
+function putPoseKeys(doc, o, keys, from = null, to = null) {
+  if (o.type !== 'person') throw new Error(`${o.id} is a ${o.type}: only a person has poses`);
+  const t0 = doc.timeline.start || 0;
+  o.poses = (o.poses || []).filter((k) => from == null || k.t < t0 + from - 1e-3 || k.t > t0 + to + 1e-3);
+  for (const k of keys) {
+    const key = normPoseKey({ ...k, t: k.t + t0 });
+    const i = o.poses.findIndex((x) => Math.abs(x.t - key.t) < 1e-3);
+    if (i >= 0) o.poses[i] = key; else o.poses.push(key);
+  }
+  o.poses.sort((a, b) => a.t - b.t);
+}
+
+// Actions: what a person does over a stretch of time, written as pose keys (and, for the ones that travel, a move).
+//   travel: walks or runs to `to` (or by `by`), turning to face the way it goes, its stride timed to its speed.
+//   steps: [share of `over`, pose, joints?] keys; `then` is the pose it ends in (default the one it starts in).
+//   push: a move it makes on its own (m, in its own frame: +z ahead), e.g. knocked back by a hit.
+export const PERSON_ACTIONS = {
+  walk: { travel: 'walk', speed: 1.4, step: 0.42, about: 'walk to a point (to / by), facing the way it goes' },
+  run: { travel: 'run', speed: 5, step: 0.8, about: 'run to a point (to / by), facing the way it goes' },
+  charge: { travel: 'run', speed: 7, step: 0.9, joints: { body: 10, spine: 22, neck: -18 }, about: 'sprint at a target (to / by), leaning in hard' },
+  punch: { over: 0.8, steps: [[0, 'ready'], [0.4, 'wind-up'], [0.55, 'punch'], [0.8, 'punch'], [1, 'ready']], about: 'a right straight from a fighting stance' },
+  strike: { over: 1, steps: [[0, 'ready'], [0.45, 'overhead'], [0.6, 'slash'], [0.85, 'slash'], [1, 'ready']], about: 'raise a weapon overhead and bring it down across' },
+  fire: { over: 1.5, burst: 0.12, steps: [[0, 'aim']], about: 'aim and fire a rifle: a burst of recoil kicks' },
+  hit: { over: 0.8, steps: [[0.12, 'hit'], [0.6, 'stagger'], [1, 'stand']], push: [0, 0, -1.2], about: 'struck from the front and knocked back a step or two' },
+  fall: { over: 1.2, steps: [[0.12, 'hit'], [0.45, 'stagger'], [1, 'lie']], push: [0, 0, -1.5], then: 'lie', about: 'struck down: thrown back onto the ground' },
+  jump: { over: 1, steps: [[0, 'stand'], [0.2, 'crouch'], [0.35, 'jump'], [0.75, 'jump'], [0.88, 'crouch'], [1, 'stand']], leap: 1.2, about: 'crouch, spring up, land' },
+  cheer: { over: 2, cycle: 'cheer', period: 0.9, about: 'pump the fists, celebrating' },
+};
 
 /** Joint angles as text, the way canvas --joints takes them: "kneeL=90 shoulderR=80,0,10". */
 export function jointsText(j) {
@@ -190,7 +284,7 @@ function normParams(type, params = {}, base) {
     if (!(k in spec.params)) throw new Error(`${type} has no param "${k}" (params: ${Object.keys(spec.params).join(', ')})`);
     const choices = spec.choices?.[k], pattern = spec.strings?.[k];
     if (pattern) {
-      if (v !== null && (typeof v !== 'string' || !pattern.test(v) || v.includes('..'))) throw new Error(`${type}.${k} must be a file name in the scene's models/ folder (.glb), got ${JSON.stringify(v)}`);
+      if (v !== null && (typeof v !== 'string' || !pattern.test(v) || v.includes('..'))) throw new Error(`${type}.${k} must be a file name in the scene's ${spec.folder}/ folder (${spec.ext}), got ${JSON.stringify(v)}`);
     } else if (spec.check?.[k]) {
       out[k] = spec.check[k](v); continue;
     } else if (choices) {
@@ -201,9 +295,15 @@ function normParams(type, params = {}, base) {
   return out;
 }
 
-const OBJECT_FIELDS = new Set(['op', 'type', 'name', 'id', 'newId', 'position', 'rotation', 'scale', 'move', 'color', 'note', 'size', 'params', 'anim', 'shot']);
+const OBJECT_FIELDS = new Set(['op', 'type', 'name', 'id', 'newId', 'position', 'rotation', 'scale', 'move', 'color', 'note', 'size', 'params', 'anim', 'poses', 'shot']);
 
 // Split loose fields ({w:2, r:1}) out of an op into params. Unknown fields are errors (catches typos).
+function needsFile(o) {
+  if (o.type === 'model' && !o.params.file) throw new Error('a model needs a file: upload it with "canvas import <file.glb>"');
+  if (o.type === 'cutout' && !o.params.file) throw new Error('a cutout needs a file: upload it with "canvas import <file.png>"');
+  if (o.type === 'cutout' && !(o.params.h > 0 && o.params.aspect > 0)) throw new Error('a cutout needs h and aspect above 0');
+}
+
 function pickParams(type, op) {
   const spec = PRIMITIVES[type];
   for (const k of Object.keys(op)) {
@@ -319,6 +419,12 @@ function syncAnim(o) {
 // Object keys are stored in action time, shared by every shot; a shot shows the action from its
 // timeline.start (default 0). Ops take shot time, like the playhead.
 const actionStart = (doc) => doc.timeline.start || 0;
+// The pose a person is in at shot time t: the last pose key at or before it, else its own pose.
+function samplePoseName(o, doc, t) {
+  const tt = t + actionStart(doc);
+  const k = [...(o.poses || [])].reverse().find((x) => x.t <= tt + 1e-3);
+  return k ? (k.cycle ? 'stand' : k.pose) : (o.params.pose || 'stand');
+}
 // Add or replace a key at shot time t; missing fields come from where the object is at t.
 function putAnimKey(doc, o, k) {
   const at = sampleObject(o, { ...doc.timeline, speed: 'linear' }, k.t);
@@ -440,9 +546,13 @@ export const OPS = {
       scale: op.scale != null ? vec3(op.scale, 'scale') : [1, 1, 1],
       color: color(op.color),
     };
-    if (type === 'model' && !obj.params.file) throw new Error('a model needs a file: upload it with "canvas import <file.glb>"');
+    needsFile(obj);
     if (op.note) obj.note = String(op.note);
     if (Array.isArray(op.anim) && op.anim.length) { obj.anim = op.anim.map((k) => normAnimKey(k, obj)); syncAnim(obj); }
+    if (Array.isArray(op.poses) && op.poses.length) {
+      if (type !== 'person') throw new Error('only a person has poses');
+      obj.poses = op.poses.map(normPoseKey).sort((x, y) => x.t - y.t);
+    }
     doc.objects.push(obj);
     return { id };
   },
@@ -456,7 +566,7 @@ export const OPS = {
     }
     const params = pickParams(o.type, op);
     if (Object.keys(params).length) o.params = normParams(o.type, params, o.params);
-    if (o.type === 'model' && !o.params.file) throw new Error('a model needs a file: upload it with "canvas import <file.glb>"');
+    needsFile(o);
     if (op.name != null) o.name = String(op.name);
     // On an animated object, changing its transform shifts the whole move (every key) by the same amount.
     const before = { position: [...o.position], rotation: [...o.rotation], scale: [...o.scale] };
@@ -493,6 +603,8 @@ export const OPS = {
     copy.name = op.name || copy.id;
     const off = op.offset != null ? vec3(op.offset, 'offset') : [1, 0, 0];
     copy.position = copy.position.map((v, i) => round(v + off[i]));
+    copy.anim?.forEach((k) => { k.position = k.position.map((v, i) => round(v + off[i])); }); // the move comes along
+    if (op.delay) [...(copy.anim || []), ...(copy.poses || [])].forEach((k) => { k.t = round(Math.max(0, k.t + Number(op.delay))); });
     doc.objects.push(copy);
     return { id: copy.id };
   },
@@ -679,6 +791,87 @@ export const OPS = {
     return { id: o.id, from: round(at), to: round(at + over), keys: o.anim.length };
   },
 
+  // ----- person poses -----
+  /** Key a person's pose at shot time t (cycle: seconds per full cycle, alternating it with its mirror image). */
+  'pose.key'(doc, op) {
+    const o = findObject(doc, op.id);
+    putPoseKeys(doc, o, [{ t: op.t ?? 0, pose: op.pose, joints: op.joints, ease: op.ease, cycle: op.cycle }]);
+    return { id: o.id, t: round(op.t ?? 0), poses: o.poses.length };
+  },
+
+  'pose.remove'(doc, op) {
+    const o = findObject(doc, op.id);
+    const t0 = actionStart(doc), before = o.poses?.length || 0;
+    o.poses = (o.poses || []).filter((k) => (op.t != null ? Math.abs(k.t - t0 - op.t) >= 1e-3 : false));
+    if (op.t != null && o.poses.length === before) throw new Error(`${o.id} has no pose key at ${op.t}s`);
+    if (!o.poses.length) delete o.poses;
+    return { id: o.id, poses: o.poses?.length || 0 };
+  },
+
+  /**
+   * A person does an action (PERSON_ACTIONS) from `at` (shot time, default 0) for `over` seconds, replacing its pose
+   * keys in that stretch. Travelling actions need `to` or `by` and set their own `over` from the speed unless given.
+   */
+  'pose.action'(doc, op) {
+    const o = findObject(doc, op.id);
+    const act = PERSON_ACTIONS[op.action];
+    if (!act) throw new Error(`no action "${op.action}" (actions: ${Object.keys(PERSON_ACTIONS).join(', ')})`);
+    if (o.type !== 'person') throw new Error(`${o.id} is a ${o.type}: only a person can do an action`);
+    const at = op.at ?? 0;
+    if (!(at >= 0)) throw new Error('at must be a time ≥ 0');
+    const speedless = { ...doc.timeline, speed: 'linear' };
+    const here = sampleObject(o, speedless, at);
+    const startPose = samplePoseName(o, doc, at);
+    const H = objectHeight({ ...o, params: { ...o.params, pose: 'stand' } });
+    let over = op.over, keys = [], moved = null;
+    if (act.travel) {
+      let end = op.to != null ? vec3(op.to, 'to') : op.by != null ? vec3(op.by, 'by').map((v, i) => here.position[i] + v) : null;
+      if (!end) throw new Error(`${op.action} needs to: [x, y, z] or by: [dx, dy, dz]`);
+      const d = [end[0] - here.position[0], end[2] - here.position[2]], dist = Math.hypot(...d);
+      if (dist < 0.05) throw new Error(`${op.action}: it is already there`);
+      over ??= round(dist / (op.speed ?? act.speed));
+      if (!(over > 0)) throw new Error('over must be a duration > 0');
+      const yaw = round((Math.atan2(d[0], d[1]) * 180) / Math.PI);
+      const rot = [here.rotation[0], yaw, here.rotation[2]];
+      putAnimKey(doc, o, { t: at, position: here.position, rotation: rot, ease: op.ease ?? 'linear' });
+      putAnimKey(doc, o, { t: at + over, position: end.map(round), rotation: rot, ease: op.ease ?? 'linear' });
+      // a full cycle is two steps; a step is a share of the body's height, so its feet keep pace with the ground
+      const cycle = Math.min(2, Math.max(0.3, (2 * act.step * H) / (dist / over)));
+      keys = [{ t: at, pose: act.travel, joints: act.joints, cycle }, { t: at + over, pose: op.then ?? 'stand' }];
+      moved = { end: end.map(round), facing: yaw };
+    } else {
+      over ??= act.over;
+      if (!(over > 0)) throw new Error('over must be a duration > 0');
+      if (act.cycle) keys = [{ t: at, pose: act.cycle, cycle: act.period }, { t: at + over, pose: op.then ?? startPose }];
+      else keys = act.steps.map(([u, pose, joints]) => ({ t: at + u * over, pose, joints }));
+      if (act.steps && act.steps[0][0] > 0) keys.unshift({ t: at, pose: startPose });
+      const end = op.then ?? act.then;
+      if (end && !act.cycle) keys[keys.length - 1].pose = end;
+      if (act.burst) { // recoil kicks: the arms and chest jolt back and settle, again and again
+        const kick = { spine: -6, neck: -4, shoulderR: [62, 35], elbowR: 118, shoulderL: [70, -15], elbowL: 40 };
+        for (let s = act.burst; s < over - act.burst / 2; s += act.burst) keys.push({ t: at + s - act.burst / 2, pose: 'aim', joints: kick, ease: 'easeOut' }, { t: at + s, pose: 'aim', ease: 'easeOut' });
+        keys.push({ t: at + over, pose: op.then ?? 'aim' });
+      }
+      const yaw = (here.rotation[1] * Math.PI) / 180;
+      const push = op.by != null ? vec3(op.by, 'by') : act.push && [act.push[0] * Math.cos(yaw) + act.push[2] * Math.sin(yaw), 0, -act.push[0] * Math.sin(yaw) + act.push[2] * Math.cos(yaw)];
+      if (push) {
+        const end = here.position.map((v, i) => round(v + push[i]) || 0);
+        putAnimKey(doc, o, { t: at + over * 0.1, position: here.position, ease: 'easeOut' });
+        putAnimKey(doc, o, { t: at + over * 0.7, position: end });
+        moved = { end };
+      }
+      if (act.leap) { // up and down: the body leaves the ground at 0.35 and lands at 0.88
+        const up = round((op.height ?? act.leap * 0.5) * (H / 1.8));
+        const p = here.position;
+        putAnimKey(doc, o, { t: at + over * 0.33, position: p, ease: 'easeOut' });
+        putAnimKey(doc, o, { t: at + over * 0.6, position: [p[0], round(p[1] + up), p[2]], ease: 'easeIn' });
+        putAnimKey(doc, o, { t: at + over * 0.88, position: p });
+      }
+    }
+    putPoseKeys(doc, o, keys.map((k) => ({ ...k, t: round(k.t), ease: k.ease ?? 'easeInOut' })), at, at + over);
+    return { id: o.id, action: op.action, from: round(at), to: round(at + over), poses: o.poses.length, ...(moved && moved) };
+  },
+
   'anim.remove'(doc, op) {
     const o = findObject(doc, op.id);
     const before = o.anim?.length || 0;
@@ -699,7 +892,7 @@ export const OPS = {
         // the action is shared, so with several shots only this shot's camera is stretched. One shot: its
         // object keys stretch with it, from where the shot picks up the action (and move with a new start)
         const s0 = tl.start || 0, s1 = op.start != null ? Number(op.start) : s0;
-        if (doc.shots.length < 2) doc.objects.forEach((o) => o.anim?.forEach((k) => { k.t = round(Math.max(0, s1 + (k.t - s0) * f)); }));
+        if (doc.shots.length < 2) doc.objects.forEach((o) => [...(o.anim || []), ...(o.poses || [])].forEach((k) => { k.t = round(Math.max(0, s1 + (k.t - s0) * f)); if (k.cycle) k.cycle = round(Math.max(0.2, k.cycle * f)); }));
       }
       tl.duration = round(op.duration);
     }
@@ -1036,11 +1229,12 @@ function normTimeline(input) {
 /** One-line description of an object, for agents. */
 export function describe(o) {
   const p = Object.entries(o.params).filter(([k, v]) => v != null && !(k === 'pose' && v === 'stand'))
-    .map(([k, v]) => (k === 'joints' ? `joints="${jointsText(v)}"` : `${k}=${v}`)).join(' ');
+    .map(([k, v]) => (k === 'joints' ? `joints="${jointsText(v)}"` : k === 'views' ? `views=${v.map((x) => `${x.file}@${x.angle}`).join(',')}` : `${k}=${v}`)).join(' ');
   const r = o.rotation.some((v) => v) ? ` rot=${o.rotation.join(',')}` : '';
   const s = o.scale.some((v) => v !== 1) ? ` scale=${o.scale.join(',')}` : '';
   const a = o.anim?.length ? ` anim: ${o.anim.map((k) => `${k.t}s@${k.position.join(',')}${k.rotation.some((v) => v) ? ` rot=${k.rotation.join(',')}` : ''}`).join(' → ')}` : '';
-  return `${o.id} (${o.type} ${p}) pos=${o.position.join(',')}${r}${s} ${o.color}${o.note ? ` — ${o.note}` : ''}${a}`;
+  const ps = o.poses?.length ? ` poses: ${o.poses.map((k) => `${k.t}s ${k.pose}${k.cycle ? `~${k.cycle}s` : ''}${k.joints ? '*' : ''}`).join(' → ')}` : '';
+  return `${o.id} (${o.type} ${p}) pos=${o.position.join(',')}${r}${s} ${o.color}${o.note ? ` — ${o.note}` : ''}${a}${ps}`;
 }
 
 export const EASE_NAMES = Object.keys(EASES);

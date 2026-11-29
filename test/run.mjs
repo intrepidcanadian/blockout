@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { createDoc, applyOps, migrate, PRIMITIVES, shotList, shotTimeline, PERSON_POSES, PERSON_JOINTS, objectHeight, parseJoints, describe } from '../core/doc.js';
 import { shotBrief, briefText, describeMove, ratioOf, timelineBrief, timelineText } from '../core/brief.js';
 import { findSlots, fillRecipe, listRecipes, BUILTIN } from '../skills/blockout-render/scripts/recipe.mjs';
+import { samplePoses } from '../core/curves.js';
 import { bezier, sampleCamera, sampleObject, resolveEase, EASES, remapTime, fovToLens, lensToFov, isCut, sweep, splitEase, removeEasePoint, easeName, easeSegments, shudderOffset } from '../core/curves.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -209,7 +210,7 @@ test('person bodies: male, female or child, height follows the body unless set',
     { op: 'add', type: 'person', name: 'b', body: 'female' },
     { op: 'add', type: 'person', name: 'c', body: 'child', h: 1.1 },
   ]);
-  assert.deepEqual(doc.objects.map((o) => o.params), [{ h: null, body: 'male', detail: null, pose: 'stand', joints: null }, { h: null, body: 'female', detail: null, pose: 'stand', joints: null }, { h: 1.1, body: 'child', detail: null, pose: 'stand', joints: null }]);
+  assert.deepEqual(doc.objects.map((o) => o.params), [{ h: null, body: 'male', detail: null, pose: 'stand', joints: null, look: null }, { h: null, body: 'female', detail: null, pose: 'stand', joints: null, look: null }, { h: 1.1, body: 'child', detail: null, pose: 'stand', joints: null, look: null }]);
   assert.throws(() => applyOps(doc, { op: 'add', type: 'person', body: 'robot' }), /one of male, female, child/);
   assert.throws(() => applyOps(doc, { op: 'update', id: 'a', body: 2 }), /one of/);
   // scenes saved before bodies existed stored every person at 1.8 m; they now take their body's height
@@ -1039,6 +1040,145 @@ test('model op: needs a .glb file name in models/, keeps offset and speed', () =
   assert.deepEqual([doc.objects[0].params.offset, doc.objects[0].params.speed], [2, 0.5]);
   assert.throws(() => applyOps(doc, { op: 'update', id: 'dancer', file: null }), /needs a file/);
   assert.throws(() => applyOps(createDoc(), [{ op: 'add', type: 'box', id: 'b' }, { op: 'update', id: 'b', type: 'model' }]), /needs a file/);
+});
+
+test('pose actions: travel faces the way it goes with a stride timed to its speed; strikes and hits write keys', () => {
+  const ops = [{ op: 'add', type: 'person', name: 'ret' }, { op: 'pose.action', id: 'ret', action: 'run', to: [10, 0, 0] }];
+  let { doc, results } = applyOps(createDoc(), ops);
+  const ret = doc.objects[0];
+  assert.deepEqual([results[1].from, results[1].to, results[1].facing], [0, 2, 90]); // 10 m at 5 m/s, facing +x
+  assert.deepEqual(ret.anim.map((k) => [k.t, k.position[0], k.rotation[1]]), [[0, 0, 90], [2, 10, 90]]);
+  assert.deepEqual(ret.poses.map((k) => [k.t, k.pose]), [[0, 'run'], [2, 'stand']]);
+  assert.ok(ret.poses[0].cycle > 0.3 && ret.poses[0].cycle < 1, 'a run cycle well under a second');
+  ({ doc } = applyOps(doc, { op: 'pose.action', id: 'ret', action: 'punch', at: 2 }));
+  assert.deepEqual(doc.objects[0].poses.map((k) => k.pose), ['run', 'ready', 'wind-up', 'punch', 'punch', 'ready']); // the stand at 2 s was replaced
+  ({ doc } = applyOps(doc, [{ op: 'add', type: 'person', name: 'foe', position: [12, 0, 0], rotation: [0, -90, 0] }, { op: 'pose.action', id: 'foe', action: 'fall', at: 2.3 }]));
+  const foe = doc.objects[1];
+  assert.equal(foe.poses.at(-1).pose, 'lie');
+  assert.deepEqual(foe.anim.at(-1).position, [13.5, 0, 0]); // knocked back: away from the way it faces (−x)
+  ({ doc } = applyOps(doc, { op: 'duplicate', id: 'foe', offset: [0, 0, 2], delay: 0.5 }));
+  const copy = doc.objects[2];
+  assert.deepEqual([copy.poses[0].t, copy.anim.at(-1).position], [2.8, [13.5, 0, 2]]);
+  assert.throws(() => applyOps(doc, { op: 'pose.action', id: 'ret', action: 'dance' }), /no action "dance"/);
+  assert.throws(() => applyOps(doc, { op: 'pose.action', id: 'ret', action: 'walk' }), /needs to/);
+  assert.throws(() => applyOps(createDoc(), [{ op: 'add', type: 'box', id: 'b' }, { op: 'pose.action', id: 'b', action: 'punch' }]), /only a person/);
+  assert.throws(() => applyOps(doc, { op: 'pose.key', id: 'ret', t: 1, pose: 'moonwalk' }), /no pose "moonwalk"/);
+  assert.throws(() => applyOps(doc, { op: 'pose.key', id: 'ret', t: 1, pose: 'run', cycle: 50 }), /cycle/);
+  // a saved scene with pose keys loads again
+  assert.equal(migrate(JSON.parse(JSON.stringify(doc))).objects[0].poses.length, 6);
+  assert.match(describe(doc.objects[0]), /poses: 0s run~[0-9.]+s → 2s ready/);
+});
+
+test('samplePoses: a stride runs pose, passing pose, mirror, mirrored passing pose; plain keys blend on their ease', () => {
+  const tl = { duration: 5, keys: [] };
+  const o = { poses: [{ t: 0, pose: 'run', cycle: 1, ease: 'linear' }, { t: 2, pose: 'stand', ease: 'linear' }, { t: 3, pose: 'punch', ease: 'linear' }] };
+  const at = (t) => samplePoses(o, tl, t).map((e) => `${e.pose}${e.mirror ? '~' : ''}@${e.w.toFixed(2)}`).join(' ');
+  assert.equal(at(0), 'run@1.00');
+  assert.equal(at(0.25), 'run-pass@1.00');
+  assert.equal(at(0.5), 'run~@1.00');
+  assert.equal(at(0.75), 'run-pass~@1.00');
+  const out = samplePoses(o, tl, 1.875); // blending out over the last 0.25 s: half the stride, half standing
+  assert.equal(Math.round(out.reduce((sum, e) => sum + e.w, 0) * 1000) / 1000, 1);
+  assert.equal(out.find((e) => e.pose === 'stand').w.toFixed(2), '0.50');
+  assert.match(at(1.9), /stand@0\.60/);
+  assert.equal(at(2.5), 'stand@0.50 punch@0.50');
+  assert.equal(at(9), 'punch@1.00');
+  assert.equal(samplePoses({ params: { pose: 'sit' } }, tl, 1)[0].pose, 'sit');
+});
+
+test('mannequin blends: a mirror swaps the sides and reverses the trunk; a pose blended with itself is unchanged', async () => {
+  const { mirrorJoints, blendPoses, poseJoints } = await import('../app/mannequin.js');
+  assert.deepEqual(mirrorJoints({ kneeL: 90, shoulderR: [80, 10, 5], spine: [10, 4, 20] }), { kneeR: 90, shoulderL: [80, 10, 5], spine: [10, -4, -20] });
+  const half = blendPoses([{ pose: 'punch', w: 0.5 }, { pose: 'punch', w: 0.5 }]), full = poseJoints('punch');
+  for (const [k, v] of Object.entries(full)) assert.deepEqual(half[k].map((x) => Math.round(x * 1000) / 1000), [].concat(v, 0, 0).slice(0, 3), k);
+});
+
+test('a person can stand for someone (look), and the brief lists what people do and who is who', () => {
+  assert.throws(() => applyOps(createDoc(), { op: 'add', type: 'person', look: '../x.png' }), /cutouts\/ folder/);
+  const { doc } = applyOps(createDoc(), [
+    { op: 'add', type: 'person', name: 'ret', look: 'ret-body-1-1a2b3c4d.png' },
+    { op: 'add', type: 'cutout', name: 'ling', file: 'zergling-1a2b3c4d.png', aspect: 1.3, h: 1.1 },
+    { op: 'pose.action', id: 'ret', action: 'charge', to: [0, 0, 7] },
+    { op: 'pose.action', id: 'ret', action: 'strike', at: 1 },
+  ]);
+  const b = shotBrief(doc);
+  assert.deepEqual(b.people[0].steps.map((x) => x.what), ['charging', 'ready', 'overhead', 'slash', 'ready']);
+  assert.deepEqual(b.cast.map((c) => [c.id, c.file]), [['ret', 'ret-body-1-1a2b3c4d.png'], ['ling', 'zergling-1a2b3c4d.png']]);
+  const text = briefText(b);
+  assert.match(text, /people in action:\n  ret: 0\.00s charging, 1\.00s ready/);
+  assert.match(text, /cast \(reference images.*\n  ret \(mannequin\): cutouts\/ret-body-1-1a2b3c4d\.png/);
+});
+
+test('cutout op: needs an image in cutouts/, h and aspect above 0, face camera or fixed', async () => {
+  assert.throws(() => applyOps(createDoc(), { op: 'add', type: 'cutout' }), /needs a file/);
+  assert.throws(() => applyOps(createDoc(), { op: 'add', type: 'cutout', file: '../x.png' }), /cutouts\/ folder/);
+  assert.throws(() => applyOps(createDoc(), { op: 'add', type: 'cutout', file: 'x.glb' }), /cutouts\/ folder/);
+  assert.throws(() => applyOps(createDoc(), { op: 'add', type: 'cutout', file: 'x.png', face: 'up' }), /camera, fixed/);
+  assert.throws(() => applyOps(createDoc(), { op: 'add', type: 'cutout', file: 'x.png', h: 0 }), /above 0/);
+  const { doc } = applyOps(createDoc(), { op: 'add', type: 'cutout', name: 'ling', file: 'ling-1a2b3c4d.png', size: [1.1], aspect: 1.8 });
+  assert.deepEqual(doc.objects[0].params, { file: 'ling-1a2b3c4d.png', h: 1.1, aspect: 1.8, face: 'camera', views: null });
+  assert.equal(objectHeight(doc.objects[0]), 1.1);
+  assert.throws(() => applyOps(createDoc(), { op: 'add', type: 'cutout', file: 'x.png', views: [{ file: 'y.png', aspect: 1 }] }), /angle must be degrees/);
+  assert.throws(() => applyOps(createDoc(), { op: 'add', type: 'cutout', file: 'x.png', views: [{ file: '../y.png', angle: 0, aspect: 1 }] }), /cutouts\/ folder/);
+  const turned = applyOps(createDoc(), { op: 'add', type: 'cutout', file: 'x.png', views: [{ file: 'y.png', angle: -180, aspect: 0.5 }, { file: 'z.png', angle: 270, aspect: 0.3 }] }).doc.objects[0];
+  assert.deepEqual(turned.params.views.map((v) => v.angle), [180, -90]);
+  const { imageSize } = await import('../server/index.mjs');
+  const png = Buffer.alloc(33); png.writeUInt32BE(0x89504e47, 0); png.write('IHDR', 12, 'latin1'); png.writeUInt32BE(640, 16); png.writeUInt32BE(320, 20);
+  assert.deepEqual(imageSize(png), { type: 'png', width: 640, height: 320 });
+  assert.equal(imageSize(Buffer.from('GIF89a and some more bytes to pad it out')), null);
+});
+
+test('canvas import adds images as cutouts, with heights from a cutouts manifest', async () => {
+  const os = await import('node:os');
+  const zlib = await import('node:zlib');
+  const { spawn, execFileSync } = await import('node:child_process');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'canvas-cutout-'));
+  const port = 5395;
+  const srv = spawn(process.execPath, [path.join(ROOT, 'bin/canvas.mjs'), 'serve', '--scene', path.join(dir, 'scene.json'), '--port', String(port)], { stdio: 'ignore' });
+  const base = `http://127.0.0.1:${port}`;
+  for (let i = 0; i < 50; i++) { try { await fetch(`${base}/api/status`); break; } catch { await new Promise((r) => setTimeout(r, 100)); } }
+  const cli = (...args) => execFileSync(process.execPath, [path.join(ROOT, 'bin/canvas.mjs'), ...args], { env: { ...process.env, CANVAS_PORT: String(port) }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const png = (w, h) => { // a real, fully transparent RGBA PNG
+    const chunk = (type, data) => { const b = Buffer.alloc(12 + data.length); b.writeUInt32BE(data.length, 0); b.write(type, 4, 'latin1'); data.copy(b, 8); b.writeUInt32BE(zlib.crc32(b.subarray(4, 8 + data.length)), 8 + data.length); return b; };
+    const ihdr = Buffer.alloc(13); ihdr.writeUInt32BE(w, 0); ihdr.writeUInt32BE(h, 4); ihdr[8] = 8; ihdr[9] = 6;
+    return Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), chunk('IHDR', ihdr), chunk('IDAT', zlib.deflateSync(Buffer.alloc((w * 4 + 1) * h))), chunk('IEND', Buffer.alloc(0))]);
+  };
+  try {
+    fs.mkdirSync(path.join(dir, 'cuts', 'unit'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'cuts', 'unit', 'zergling.png'), png(40, 20));
+    fs.writeFileSync(path.join(dir, 'cuts', 'unit', 'wraith.png'), png(30, 10));
+    fs.mkdirSync(path.join(dir, 'cuts', 'player'));
+    for (const v of [1, 2, 3, 4]) fs.writeFileSync(path.join(dir, 'cuts', 'player', `ret-body-${v}.png`), png(10 + v, 30));
+    const ret = (v, angle) => ({ file: `player/ret-body-${v}.png`, name: `ret-body-${v}`, kind: 'player', view: `body-${v}`, source: '/x/ret.png', height: 1.8, lift: 0, angle });
+    fs.writeFileSync(path.join(dir, 'cuts', 'manifest.json'), JSON.stringify({ cutouts: [
+      { file: 'unit/zergling.png', name: 'zergling', kind: 'unit', height: 1.1, lift: 0 },
+      { file: 'unit/wraith.png', name: 'wraith', kind: 'unit', height: 4, lift: 6 },
+      ret(1, 0), ret(2, 90), ret(3, 90), ret(4, 180)] }));
+    const one = cli('import', path.join(dir, 'cuts', 'unit', 'zergling.png'), '--pos', '1,0,2');
+    assert.match(one, /^zergling: zergling\.png → cutouts\/zergling-[0-9a-f]{8}\.png \(40×20px, 1\.1 m tall\)/);
+    cli('import', path.join(dir, 'cuts', 'unit'), '--pos', '0,0,-5', '--face', 'fixed');
+    const { doc } = await (await fetch(`${base}/api/doc`)).json();
+    const [ling, wraith, ling2] = doc.objects;
+    assert.deepEqual([ling.type, ling.params.h, ling.params.aspect, ling.params.face, ling.position], ['cutout', 1.1, 2, 'camera', [1, 0, 2]]);
+    assert.deepEqual([wraith.params.h, wraith.params.face, wraith.position, wraith.note], [4, 'fixed', [0, 6, -5], 'unit from wraith.png']);
+    assert.deepEqual([ling2.params.h, ling2.position], [1.1, [7.6, 0, -5]]); // half the 12 m wraith card, a 0.5 m gap, half of 2.2 m
+    assert.equal((await fetch(`${base}/cutouts/${ling.params.file}`)).headers.get('content-type'), 'image/png');
+    fs.writeFileSync(path.join(dir, 'bad.png'), 'nope');
+    assert.throws(() => cli('import', path.join(dir, 'bad.png')), /not a PNG or WebP/);
+    // one view of a player: the card is their front, with the other sides (one per side) along to turn with the camera
+    const said = cli('import', path.join(dir, 'cuts', 'player', 'ret-body-3.png'), '--pos', '0,0,9');
+    assert.match(said, /^ret: ret-body-1\.png [^\n]*\n  turns with the camera: front \+ ret-body-2\.png @ 90°, ret-body-4\.png @ 180°/);
+    let d = (await (await fetch(`${base}/api/doc`)).json()).doc;
+    const card = d.objects.find((o) => o.id === 'ret');
+    assert.deepEqual(card.params.views.map((v) => [v.angle, v.aspect]), [[90, 0.4], [180, 0.467]]);
+    cli('import', path.join(dir, 'cuts', 'player', 'ret-body-2.png'), '--views', 'none', '--name', 'ret-side');
+    cli('views', 'ret-side', `${path.join(dir, 'cuts', 'player', 'ret-body-4.png')}@180`);
+    d = (await (await fetch(`${base}/api/doc`)).json()).doc;
+    assert.deepEqual(d.objects.find((o) => o.id === 'ret-side').params.views.map((v) => v.angle), [180]);
+    cli('views', 'ret-side', 'none');
+    d = (await (await fetch(`${base}/api/doc`)).json()).doc;
+    assert.equal(d.objects.find((o) => o.id === 'ret-side').params.views, null);
+  } finally { srv.kill(); }
 });
 
 test('glbInfo reads clip lengths and height from a GLB without loading it', async () => {

@@ -181,6 +181,30 @@ canvas storyboard --frames 6                # check it, then reply
   object's keys show as circles under the camera keys; dragging an animated object with the gizmo keys it
   at the playhead.
 
+## 4a1. People in action: actions and pose keys
+
+A person moves its body, not just its position: an action writes a run of pose keys (and the move, for one that
+travels or gets knocked back). Chain them on the shared action time; each replaces what was in its stretch.
+
+```bash
+canvas add person --name ret --pos -8,0,2 --look ~/Players/cutouts/player/ret-body-1.png   # stands in for Ret
+canvas act ret charge --to 0,0,2 --at 0.2        # sprints there, facing that way, stride timed to the speed
+canvas act ret strike --at 1.4                   # overhead, down across, back to guard (1 s)
+canvas act foe hit --at 1.6                      # thrown back a step or two (fall: onto the ground)
+canvas act marine fire --at 0.4 --over 2         # aims, then a burst of recoil kicks
+canvas dup ling --offset 1.5,0,-2 --delay 0.25   # a crowd: copies keep the moves, starting later
+canvas actions                                   # the list: walk run charge punch strike fire hit fall jump cheer
+```
+
+- Time contact to land on one frame: the strike's down-swing is at `at + 0.6 × over`, a punch lands at `at + 0.55 × over`,
+  so key the hit on the other one there.
+- For anything the actions don't cover, key poses yourself: `canvas pose <id> --t 1 --pose kneel` (blends from the
+  key before), `--joints` on top, `--cycle 0.8` to repeat a pose with its mirror image.
+- `--look` makes the mannequin stand for a character: the canvas shows their picture over its head, and `canvas brief`
+  lists them under "cast" so the render passes the image as a reference. Prefer a mannequin with a look over a cutout
+  for anyone who moves their body; keep cutouts for creatures, vehicles and buildings.
+- Check timing with `canvas storyboard --frames 12` from a side-on camera before keying the shot's camera.
+
 ## 4a2. Imported models: a GLB as the subject or the set
 
 When the user gives you a `.glb` (a captured performance, a scanned character, a ready-made set), import it
@@ -196,6 +220,27 @@ canvas set dancer --offset 1.5 --speed 0.5                  # start its clip 1.5
 - `canvas ls` shows its clip length and height; aim at it by id (`around: "dancer"`, `canvas frame dancer`).
 - Look at a storyboard before keying: captured clips can sit off the ground or face away from +z; fix that
   with `canvas set --pos / --rot`, never by editing the file.
+
+## 4b2. Cutouts: the user's own characters as picture cards
+
+When the user has images of their players, creatures or vehicles with the background removed (made with
+`python3 tools/cutouts.py`, see its header), put them in the scene as cutouts instead of mannequins: the export
+then shows the real characters, which a reference-to-video model follows far better than grey figures.
+
+```bash
+canvas import ~/Players/cutouts/unit/zergling.png --pos 3,0,-2          # height from the manifest (3.08 m)
+canvas import ~/Players/cutouts/player/ret-body-1.png --name ret --h 1.78
+canvas import ~/Players/cutouts/unit --pos -10,0,-20                     # a whole folder, side by side
+canvas set ret --scale -1,1,1                                            # mirror it to face the other way
+```
+
+- A cutout is a flat card that turns to face the camera (`face: camera`). With pictures of other sides it swaps to
+  the one nearest the side the camera sees: importing one player view brings their front, sides and back along
+  (angles read from the face by `tools/cutouts.py`), so orbits and moves past a player go round them. Check a turn
+  with a storyboard; fix a wrong side with `canvas views <id> <image>@<angle> …` (90 its left, -90 its right, 180
+  its back). Units and buildings have one picture: keep big orbits round them short, or keep them small in frame.
+- Move it with `anim.move` like any object for action: a charge is a fast `anim.move` with `ease: snap`, a swarm is
+  many duplicates started apart (`canvas dup <id> --offset … --delay 0.2`). Its pivot is its lowest point (feet); flyers carry a `lift`.
 
 ## 4c. Audio: pace the shot to music or dialogue
 

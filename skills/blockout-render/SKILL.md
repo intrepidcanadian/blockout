@@ -58,6 +58,10 @@ skip the card. Do the free work (export, brief, render folder) while the user an
 - The reference images: the files attached to the canvas prompt or to the card's answers (their paths are
   in the prompt), or paths the user gives. Open each one so you know what it shows. Ask which is which
   only if you cannot tell. No images is fine: the prompt then carries the look.
+- The cast: `canvas brief` lists under "cast" the people standing in for a character (a mannequin with a look) and
+  the cutouts in the scene, each with its image in `<scene folder>/cutouts/`. They are reference images too: use one
+  image per character (not one per copy), name them in the prompt by what they do in "people in action", and say so on
+  the confirm card.
 - Where things live: `canvas status` prints `scene: <path>`; that file's folder is the **scene folder**.
   Recipes are in `<scene folder>/recipes/`, renders go to `<scene folder>/renders/`.
 

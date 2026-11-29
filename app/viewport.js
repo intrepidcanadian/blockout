@@ -7,7 +7,9 @@ import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { clone as cloneSkinned } from 'three/addons/utils/SkeletonUtils.js';
 import { buildGeometry } from './geometry.js';
-import { isCut, sampleCamera, sampleObject, remapTime, fovToLens, lensToFov } from '/core/curves.js';
+import { isCut, sampleCamera, sampleObject, samplePoses, remapTime, fovToLens, lensToFov } from '/core/curves.js';
+import { blendPoses, poseInto } from './mannequin.js';
+import { PERSON_HEIGHT } from '/core/doc.js';
 import { store } from './store.js';
 import { toast } from './ui/kit.js';
 
@@ -417,7 +419,8 @@ export class Viewport {
       seen.add(o.id);
       let m = this.meshes.get(o.id);
       // a person without its own detail follows the scene's env.people
-      const params = o.type === 'person' ? { ...o.params, detail: o.params.detail ?? env.people ?? 'low' } : o.params;
+      // a person with a pose track is always the jointed mannequin (posed again each frame: poseObjects)
+      const params = o.type === 'person' ? { ...o.params, detail: o.poses?.length ? 'high' : o.params.detail ?? env.people ?? 'low' } : o.params;
       // a model reloads only when its file changes (offset and speed are applied each frame)
       const geoKey = o.type === 'model' ? `model:${params.file}` : o.type + JSON.stringify(params);
       if (!m) {
@@ -436,16 +439,21 @@ export class Viewport {
       if (m.geoKey !== geoKey) {
         mesh.geometry.dispose(); edges.geometry.dispose();
         mesh.geometry = buildGeometry(o.type, params);
+        m.poseSig = null;
         // the low-detail person paints its face in vertex colours, multiplied by the object's colour
         mesh.material.vertexColors = !!mesh.geometry.attributes.color;
         mesh.material.needsUpdate = true;
         // A body's fine creases would draw as stray lines, so people (and imported models) show selection
-        // with a tint instead.
-        m.tint = o.type === 'person' || o.type === 'model';
-        if (o.type === 'model') this._loadModel(o.id, m, params.file); else this._dropModel(m);
+        // with a tint instead. A cutout draws its own outline round its card (Viewport._loadCutout).
+        m.tint = o.type === 'person' || o.type === 'model' || o.type === 'cutout';
+        if (o.type === 'model') this._loadModel(o.id, m, params.file);
+        else if (o.type === 'cutout') this._loadCutout(o.id, m, params);
+        else this._dropModel(m);
         edges.geometry = m.tint ? new THREE.BufferGeometry() : new THREE.EdgesGeometry(mesh.geometry, 28);
         m.geoKey = geoKey;
       }
+      if (o.type === 'person' && (m.lookFile ?? null) !== (o.params.look ?? null)) this._setLook(m, o.params.look, o.params.h ?? PERSON_HEIGHT[o.params.body] ?? PERSON_HEIGHT.male);
+      else if (m.lookSprite) m.lookSprite.position.y = (o.params.h ?? PERSON_HEIGHT[o.params.body] ?? PERSON_HEIGHT.male) + 0.12;
       mesh.material.color.set(o.color);
       if (!(this.dragging && this.gizmo.object === mesh)) {
         mesh.position.fromArray(o.position);
@@ -474,6 +482,7 @@ export class Viewport {
       m.edges.material.color.set(sel ? ACCENT : 0x000000);
       m.edges.material.opacity = sel ? 1 : 0.22;
       this._tint(m, sel && m.tint);
+      if (m.cardLine) m.cardLine.visible = sel;
     }
     const m = id && this.meshes.get(id);
     if (m) this.gizmo.attach(m.mesh); else this.gizmo.detach();
@@ -619,6 +628,7 @@ export class Viewport {
   poseObjects(t, timeline = store.doc.timeline) {
     for (const o of store.doc.objects) {
       if (o.type === 'model') this._poseModel(o, timeline, t);
+      if (o.type === 'person' && o.poses?.length) this._posePerson(o, timeline, t);
       if (!o.anim?.length) continue;
       const m = this.meshes.get(o.id);
       if (!m || (this.dragging && this.gizmo.object === m.mesh)) continue;
@@ -690,12 +700,112 @@ export class Viewport {
     this.loading.add(job);
   }
 
+  /** Show a cutout: its image on a card h tall, h × aspect wide, standing on the object's pivot. With face
+   *  'camera' the card turns about its vertical axis, just before each render, to face that render's camera, so the
+   *  shot camera, the free view and snapshots all see the picture square on. The texture loads once per file. */
+  _loadCutout(id, m, p) {
+    this._dropModel(m);
+    const key = `cutout:${JSON.stringify(p)}`;
+    m.modelFile = key;
+    // the pictures: the front (file) and any views from other sides, each with the camera bearing it was taken from
+    const list = [{ file: p.file, angle: 0, aspect: p.aspect }, ...(p.views || [])];
+    const job = Promise.all(list.map((v) => this._texture(v.file))).then((texs) => {
+      if (m.modelFile !== key || this.meshes.get(id) !== m) return; // replaced or removed while loading
+      const geo = new THREE.PlaneGeometry(1, 1).translate(0, 0.5, 0); // sized by its scale: the picture's width × h
+      // The pictures come lit already, so the card is unlit (fog still applies); alphaTest gives a crisp edge and a
+      // shadow in the subject's shape.
+      const mat = new THREE.MeshBasicMaterial({ map: texs[0], alphaTest: 0.5, side: THREE.DoubleSide });
+      const card = new THREE.Mesh(geo, mat);
+      card.castShadow = true;
+      card.userData.id = id; // a click on the card selects the object
+      const line = new THREE.LineSegments(new THREE.EdgesGeometry(geo), new THREE.LineBasicMaterial({ color: ACCENT }));
+      line.visible = false;
+      card.add(line);
+      const show = (i, flip) => { mat.map = texs[i]; card.scale.set(p.h * list[i].aspect * (flip ? -1 : 1), p.h, 1); };
+      show(0, false);
+      const gap = (a, b) => Math.abs(((((a - b) + 180) % 360) + 360) % 360 - 180);
+      const local = new THREE.Vector3();
+      card.onBeforeRender = (_r, _s, cam) => {
+        if (p.face !== 'camera') return;
+        // the camera in the object's own frame (so its rotation and a mirroring negative scale are allowed for)
+        local.setFromMatrixPosition(cam.matrixWorld);
+        m.mesh.worldToLocal(local);
+        const bearing = Math.atan2(local.x, local.z);
+        card.rotation.set(0, bearing, 0);
+        if (list.length > 1) {
+          // the picture taken nearest this side of the subject; a side seen in a mirror stands in for the other side
+          const deg = (bearing * 180) / Math.PI;
+          let best = 0, flip = false, d = Infinity;
+          list.forEach((v, i) => {
+            const plain = gap(deg, v.angle), mirrored = gap(deg, -v.angle) + 1;
+            if (plain < d) { best = i; flip = false; d = plain; }
+            if (mirrored < d) { best = i; flip = true; d = mirrored; }
+          });
+          show(best, flip);
+        }
+        card.updateMatrixWorld();
+      };
+      m.model = card;
+      m.modelMats = [mat];
+      m.cardLine = line;
+      m.mesh.add(card);
+      this._applySelection();
+    }).catch((e) => {
+      list.forEach((v) => this.textures.delete(v.file));
+      toast(`Could not load cutout ${p.file}: ${e.message}`);
+    }).finally(() => this.loading.delete(job));
+    this.loading.add(job);
+  }
+
+  /** A cutout image as a texture, loaded once per file. */
+  _texture(file) {
+    this.textures ??= new Map();
+    if (!this.textures.has(file)) {
+      this.textures.set(file, new THREE.TextureLoader().loadAsync(`/cutouts/${encodeURIComponent(file)}`).then((tex) => {
+        tex.colorSpace = THREE.SRGBColorSpace;
+        tex.anisotropy = this.renderer.capabilities.getMaxAnisotropy();
+        return tex;
+      }));
+    }
+    return this.textures.get(file);
+  }
+
+  /** Who a person stands for (its look): their picture floating over its head in the canvas, left out of
+   *  snapshots and exports (the render gets the picture itself as a reference image). */
+  _setLook(m, look, H) {
+    if (m.lookSprite) { m.mesh.remove(m.lookSprite); m.lookSprite.material.dispose(); m.lookSprite = null; }
+    m.lookFile = look;
+    if (!look) return;
+    this._texture(look).then((tex) => {
+      if (m.lookFile !== look) return;
+      const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true }));
+      const k = 0.5, a = tex.image.width / tex.image.height;
+      sprite.center.set(0.5, 0);
+      sprite.scale.set(k * a, k, 1);
+      sprite.position.set(0, H + 0.12, 0);
+      m.lookSprite = sprite;
+      m.mesh.add(sprite);
+    }).catch((e) => toast(`Could not load the look ${look}: ${e.message}`));
+  }
+
   _dropModel(m) {
     if (!m.model && !m.modelFile) return;
     m.mixer?.stopAllAction();
+    if (m.cardLine) { m.model.geometry.dispose(); m.cardLine.geometry.dispose(); m.cardLine.material.dispose(); m.cardLine = null; }
     if (m.model) m.mesh.remove(m.model);
     for (const mat of m.modelMats || []) mat.dispose();
     m.model = m.mixer = m.modelMats = m.modelFile = m.clipLength = null;
+  }
+
+  /** Bend a person with a pose track into its body at shot time t (blended from its keys). */
+  _posePerson(o, timeline, t) {
+    const m = this.meshes.get(o.id);
+    if (!m) return;
+    const H = o.params.h ?? PERSON_HEIGHT[o.params.body] ?? PERSON_HEIGHT.male;
+    const angles = blendPoses(samplePoses(o, timeline, t));
+    const sig = JSON.stringify(angles);
+    if (m.poseSig === sig) return; // a hold: nothing moved
+    if (poseInto(m.mesh.geometry, o.params.body, angles, H)) m.poseSig = sig;
   }
 
   /** Put a model's animation where it is at shot time t: the action time, less its offset, times its speed. */
@@ -795,8 +905,12 @@ export class Viewport {
     if (grid != null) this.grid.visible = !!grid;
     const sel = store.state.selection && this.meshes.get(store.state.selection);
     if (sel) { sel.edges.material.color.set(0x000000); sel.edges.material.opacity = 0.22; this._tint(sel, false); }
+    if (sel?.cardLine) sel.cardLine.visible = false;
+    const looks = [...this.meshes.values()].filter((m) => m.lookSprite);
+    looks.forEach((m) => { m.lookSprite.visible = false; });
     this.poseObjects(t, timeline);
     renderer.render(this.scene, cam);
+    looks.forEach((m) => { m.lookSprite.visible = true; });
     this.poseObjects(store.state.time);
     for (const [o, v] of restore) o.visible = v;
     if (sel) this._applySelection();

@@ -8,7 +8,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { PRIMITIVES, MOVES, createDoc, shotTimeline, PERSON_POSES, PERSON_JOINTS, parseJoints } from '../core/doc.js';
+import { PRIMITIVES, MOVES, createDoc, shotTimeline, PERSON_POSES, PERSON_JOINTS, PERSON_ACTIONS, parseJoints } from '../core/doc.js';
 import { EASES, lensToFov } from '../core/curves.js';
 import { shotBrief, briefText, timelineBrief, timelineText } from '../core/brief.js';
 import { dataDir } from '../server/paths.mjs';
@@ -48,8 +48,10 @@ Objects (meters, Y up, pivot at bottom centre, rotation in degrees)
   canvas add <type> [--name n] [--pos x,y,z] [--rot x,y,z] [--scale s|x,y,z]
                     [--size a,b,c] [--<param> v] [--color #rrggbb] [--note text]
   canvas set <id> [same flags as add] [--move dx,dy,dz] [--type t]
-  canvas dup <id> [--offset x,y,z] [--name n]
+  canvas dup <id> [--offset x,y,z] [--name n] [--delay s]   (--delay: its moves and actions start that much later)
   canvas poses                              the poses and joints a person takes (--pose sit, --joints "kneeL=90")
+  canvas add person --look <image.png | cutout id>   a mannequin that stands for someone: their picture shows over
+                                            its head in the canvas and goes to the render as a reference image
   canvas rm <id> [id...]
   canvas new                                start a new, empty scene (undoable)
   canvas clear [--keys]                     remove all objects (and camera keys)
@@ -63,6 +65,15 @@ Moving objects (keys on the shot timeline; straight-line moves with an ease, obj
                                                         (e.g. canvas move hero --to 0,0,-3 --at 1 --over 3)
   canvas okey <id> --t 2 [--pos x,y,z] [--rot x,y,z] [--scale ..] [--ease name]   key an object at a time
   canvas okey-rm <id> [--t 2]               remove one object key (or, without --t, all of its animation)
+
+People in action (a person's pose track: its body moves from pose to pose; canvas actions lists the actions)
+  canvas act <id> <action> [--at 0] [--over s] [--to x,y,z | --by dx,dy,dz] [--speed m/s] [--then pose] [--height m]
+                   walk / run / charge go to --to (or --by), facing that way, stride timed to the speed;
+                   punch strike fire hit fall jump cheer play on the spot (hit and fall knock it back)
+                   e.g. canvas act ret charge --to 0,0,-8 --at 0.5   then   canvas act ret strike --at 1.8
+  canvas pose <id> --t 1 --pose name [--joints "..."] [--cycle s] [--ease name]   key a pose (--cycle: seconds
+                   per full cycle, alternating the pose with its mirror image: a run pose with --cycle 0.6 runs)
+  canvas pose-rm <id> [--t 1]               remove one pose key (or, without --t, the whole pose track)
 
 Shots (one set, several cameras: objects and their moves are shared, each shot has its own camera
 timeline, length, fps and audio; camera, timeline and render commands work on the active shot)
@@ -112,6 +123,16 @@ keys in between are replaced. Both stay ordinary keys you can drag, re-key and e
   canvas import <file.glb> [--name n] [--pos x,y,z] [--rot x,y,z] [--scale s] [--offset s] [--speed v] [--fit]
                   add a GLB as a model object (a scanned or captured character, a set); its first animation
                   plays on the action time from --offset at --speed; --fit makes the shot as long as the clip
+  canvas import <file.png|.webp|folder> [--h m] [--face camera|fixed] [--name n] [--pos x,y,z] [--rot x,y,z] [--scale s]
+                  add a transparent image as a cutout: a card h tall standing on its pivot, turning to face the
+                  camera (--face fixed: it faces +z). --h defaults to the height in a manifest.json from
+                  tools/cutouts.py beside the image (or a folder up), else 1.8; a flyer's lift there sets the
+                  height above --pos. A folder imports every image in it, side by side along x. Mirror: --scale -1,1,1
+                  One player view brings the player's other body views along (front, sides, back, from the
+                  manifest), so the card turns with the camera; --views none imports just that picture
+  canvas views <id> <image>@<angle> ... | none   a cutout's pictures from other sides (angle: the camera's bearing
+                  from its front, 90 its left side, -90 its right, 180 its back; one side also stands in, mirrored,
+                  for the other)
   canvas audio [file] [--offset s] [--in s] [--out s] [--volume 1] [--mute on|off] [--show-beats on|off] [--fit]
                   load a music / dialogue track onto the timeline (mixed into the export). One track spans
                   every shot, on the shared action time. --offset: action time where the file starts
@@ -240,6 +261,106 @@ const shotLine = (s, i) => `${s.active ? '*' : ' '} ${i + 1} ${s.id}${s.name !==
 const rpc = (method, params = {}, timeout) => api('POST', '/api/rpc', { method, params, timeout }).then((d) => d.result);
 const out = (v) => console.log(typeof v === 'string' ? v : JSON.stringify(v, null, 2));
 
+const IMAGE_EXT = /\.(png|webp)$/i;
+
+/** --look on a person: an image file (uploaded to cutouts/), a cutout object's id (its image) or a file in cutouts/. */
+async function withLook(o) {
+  if (o.look == null || o.look === null) return o;
+  const v = String(o.look);
+  if (/[/\\]/.test(v) || fs.existsSync(v)) {
+    const file = path.resolve(v);
+    if (!fs.existsSync(file)) throw new Error(`--look: no such file: ${v}`);
+    const res = await fetch(`${BASE}/api/cutout?name=${encodeURIComponent(path.basename(file))}`, { method: 'POST', body: fs.readFileSync(file) })
+      .catch(() => { throw new Error(`canvas server is not running at ${BASE}`); });
+    const up = await res.json();
+    if (!up.ok) throw new Error(`--look: ${up.error}`);
+    return { ...o, look: up.file };
+  }
+  if (!IMAGE_EXT.test(v)) {
+    const cut = (await api('GET', '/api/doc')).doc.objects.find((x) => x.id === v || x.name === v);
+    if (!cut || cut.type !== 'cutout') throw new Error(`--look: "${v}" is not an image file or a cutout in the scene`);
+    return { ...o, look: cut.params.file };
+  }
+  return o;
+}
+
+/** What tools/cutouts.py measured for an image: its entry in a manifest.json beside it or up to two folders up. */
+function cutoutInfo(file) {
+  for (let dir = path.dirname(file), i = 0; i < 3; i++, dir = path.dirname(dir)) {
+    const m = path.join(dir, 'manifest.json');
+    if (!fs.existsSync(m)) continue;
+    try {
+      const all = JSON.parse(fs.readFileSync(m, 'utf8')).cutouts || [];
+      const e = all.find((c) => path.resolve(dir, c.file) === file);
+      // the other pictures cut from the same image (a player's other body views), with their paths
+      if (e) return { ...e, siblings: all.filter((c) => c.source === e.source && c !== e).map((c) => ({ ...c, path: path.resolve(dir, c.file) })) };
+    } catch { /* not ours */ }
+  }
+  return null;
+}
+
+/** canvas import for images: each becomes a cutout object (see the help for canvas import). */
+async function uploadCutout(f) {
+  const res = await fetch(`${BASE}/api/cutout?name=${encodeURIComponent(path.basename(f))}`, { method: 'POST', body: fs.readFileSync(f) })
+    .catch(() => { throw new Error(`canvas server is not running at ${BASE}`); });
+  const up = await res.json();
+  if (!up.ok) throw new Error(`${path.basename(f)}: ${up.error}`);
+  return up;
+}
+
+/** A player's body views from the cutouts manifest, as { front, views }: the front view (angle 0) and the others,
+ *  one per side, each uploaded. Null when the image has no measured sides. */
+async function playerViews(f, info) {
+  if (info?.angle == null) return null;
+  const body = [info, ...info.siblings].filter((c) => c.view?.startsWith('body') && c.angle != null)
+    .sort((a, b) => a.view.localeCompare(b.view, undefined, { numeric: true })); // sheet order: the first of a side wins
+  const front = body.find((c) => c.angle === 0) ?? info;
+  const seen = new Set([front.angle]), views = [];
+  for (const c of body) {
+    if (c === front || seen.has(c.angle) || !fs.existsSync(c.path ?? f)) continue;
+    seen.add(c.angle);
+    const up = await uploadCutout(c.path ?? f);
+    views.push({ file: up.file, angle: c.angle, aspect: up.aspect, from: path.basename(c.path ?? f) });
+  }
+  return views.length ? { front, views } : null;
+}
+
+async function importCutouts(target, allFlags) {
+  const { views: viewsFlag, ...flags } = allFlags;
+  const files = fs.statSync(target).isDirectory()
+    ? fs.readdirSync(target).filter((f) => IMAGE_EXT.test(f) && !f.startsWith('_')).sort().map((f) => path.join(target, f))
+    : [target];
+  if (!files.length) throw new Error(`no .png or .webp images in ${target}`);
+  if (files.length > 1 && (flags.name != null || flags.id != null)) throw new Error('--name and --id are for one image, not a folder');
+  const fields = objectFields(flags, 'cutout');
+  const base = fields.position;
+  const ops = [], lines = [];
+  let x = base[0];
+  for (let f of files) {
+    let info = cutoutInfo(f), sides = null;
+    // one player view: bring their other sides along, so the card turns with the camera (--views none: just this one)
+    if (files.length === 1 && viewsFlag !== 'none' && String(viewsFlag) !== 'false') {
+      sides = await playerViews(f, info);
+      if (sides && sides.front !== info) { f = sides.front.path; info = cutoutInfo(f); }
+    }
+    const up = await uploadCutout(f);
+    const h = fields.h ?? info?.height ?? 1.8;
+    const base0 = (info?.name || path.basename(f, path.extname(f))).replace(/-body-\d+$/, sides ? '' : '$&');
+    const name = fields.name ?? base0.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 24);
+    const w = h * up.aspect;
+    if (files.length > 1 && ops.length) x += w / 2;
+    ops.push({ op: 'add', type: 'cutout', ...fields, name, file: up.file, aspect: up.aspect, h,
+      ...(sides && { views: sides.views.map(({ from, ...v }) => v) }),
+      position: [Math.round(x * 1000) / 1000, base[1] + (info?.lift || 0), base[2]],
+      ...(info?.kind ? { note: `${info.kind}${info.view ? ` ${info.view}` : ''} from ${path.basename(info.source || f)}` } : {}) });
+    x += w / 2 + 0.5;
+    lines.push(`${path.basename(f)} → cutouts/${up.file} (${up.width}×${up.height}px, ${h} m tall${info?.height == null && fields.h == null ? ', height not measured: set it with --h' : ''}${info?.lift ? `, ${info.lift} m up` : ''})`
+      + (sides ? `\n  turns with the camera: front + ${sides.views.map((v) => `${v.from} @ ${v.angle}°`).join(', ')}` : ''));
+  }
+  const r = await op(ops, files.length > 1 ? `import ${files.length} cutouts` : 'import cutout');
+  out(r.results.map((x, i) => `${x.id}: ${lines[i]}`).join('\n'));
+}
+
 function objectFields(flags, type) {
   const o = {};
   if (flags.name != null) o.name = String(flags.name);
@@ -360,7 +481,7 @@ const runDir = () => path.join(dataDir(), '.canvas');
 // that prefix and it can only change its own objects, never the camera, timeline, env or the whole scene.
 function checkScope(ops, prefix) {
   const ok = (id) => typeof id === 'string' && id.startsWith(prefix);
-  const OBJ = new Set(['add', 'update', 'remove', 'duplicate', 'anim.key', 'anim.move', 'anim.remove']);
+  const OBJ = new Set(['add', 'update', 'remove', 'duplicate', 'anim.key', 'anim.move', 'anim.remove', 'pose.key', 'pose.remove', 'pose.action']);
   ops.forEach((o, i) => {
     const where = `op ${i} (${o?.op})`;
     if (o?.op === 'batch') return checkScope(o.ops || [], prefix);
@@ -486,15 +607,16 @@ const commands = {
   async add({ pos, flags }) {
     const type = pos[0];
     if (!type) throw new Error(`usage: canvas add <type> ... (types: ${Object.keys(PRIMITIVES).join(', ')})`);
-    const r = await op({ op: 'add', type, ...objectFields(flags, type) });
+    const r = await op({ op: 'add', type, ...(await withLook(objectFields(flags, type))) });
     out(r.results[0].id);
   },
   // Upload a GLB into the scene folder's models/ and add it as a model object (its first clip plays on the
   // action time). --fit makes the shot as long as the clip.
   async import({ pos, flags }) {
-    if (!pos[0]) throw new Error('usage: canvas import <file.glb> [--name n] [--pos x,y,z] [--rot x,y,z] [--scale s] [--offset s] [--speed v] [--fit]');
+    if (!pos[0]) throw new Error('usage: canvas import <file.glb|file.png> [--name n] [--pos x,y,z] [--rot x,y,z] [--scale s] [--offset s] [--speed v] [--fit]');
     const file = path.resolve(String(pos[0]));
     if (!fs.existsSync(file)) throw new Error(`no such file: ${pos[0]}`);
+    if (fs.statSync(file).isDirectory() || IMAGE_EXT.test(file)) return importCutouts(file, flags);
     const res = await fetch(`${BASE}/api/model?name=${encodeURIComponent(path.basename(file))}`, { method: 'POST', body: fs.readFileSync(file) })
       .catch(() => { throw new Error(`canvas server is not running at ${BASE}`); });
     const up = await res.json();
@@ -516,11 +638,11 @@ const commands = {
   },
   async set({ pos, flags }) {
     if (!pos[0]) throw new Error('usage: canvas set <id> --pos x,y,z ...');
-    const r = await op({ op: 'update', id: pos[0], ...objectFields(flags) });
+    const r = await op({ op: 'update', id: pos[0], ...(await withLook(objectFields(flags))) });
     out(r.results[0].id);
   },
   async dup({ pos, flags }) {
-    const r = await op({ op: 'duplicate', id: pos[0], offset: flags.offset != null ? vec(flags.offset) : undefined, name: flags.name, newId: flags.name });
+    const r = await op({ op: 'duplicate', id: pos[0], offset: flags.offset != null ? vec(flags.offset) : undefined, name: flags.name, newId: flags.name, delay: flags.delay != null ? num(flags.delay) : undefined });
     out(r.results[0].id);
   },
   async rm({ pos }) { await op({ op: 'remove', ids: pos }); out(`removed ${pos.join(', ')}`); },
@@ -664,6 +786,51 @@ const commands = {
     if (flags.ease != null) o.ease = easeArg(flags.ease);
     const r = (await op(o, `key ${pos[0]}`)).results[0];
     out(`keyed ${r.id} at ${r.t}s (${r.keys} keys)`);
+  },
+  async act({ pos, flags }) {
+    if (!pos[0] || !pos[1]) throw new Error(`usage: canvas act <id> <action> [--at s] [--over s] [--to x,y,z | --by dx,dy,dz] (actions: ${Object.keys(PERSON_ACTIONS).join(', ')})`);
+    const o = { op: 'pose.action', id: pos[0], action: String(pos[1]) };
+    for (const k of ['at', 'over', 'speed', 'height']) if (flags[k] != null) o[k] = num(flags[k]);
+    if (flags.to != null) o.to = vec(flags.to);
+    if (flags.by != null) o.by = vec(flags.by);
+    if (flags.then != null) o.then = String(flags.then);
+    if (flags.ease != null) o.ease = easeArg(flags.ease);
+    const r = (await op(o, `${pos[0]} ${pos[1]}`)).results[0];
+    out(`${r.id}: ${r.action} ${r.from}–${r.to}s${r.end ? `, ends at ${r.end.join(',')}` : ''}${r.facing != null ? ` facing ${r.facing}°` : ''} (${r.poses} pose keys)`);
+  },
+  actions() {
+    out(['Actions for a person (canvas act <id> <action> ...):', ...Object.entries(PERSON_ACTIONS).map(([k, v]) => `  ${k.padEnd(8)} ${v.about}${v.over ? ` (${v.over}s)` : ''}`)].join('\n'));
+  },
+  async pose({ pos, flags }) {
+    if (!pos[0] || flags.t == null) throw new Error('usage: canvas pose <id> --t 1 --pose name [--joints "kneeL=90"] [--cycle s] [--ease name]');
+    const o = { op: 'pose.key', id: pos[0], t: num(flags.t), pose: flags.pose != null ? String(flags.pose) : undefined };
+    if (flags.joints != null) o.joints = parseJoints(flags.joints);
+    if (flags.cycle != null) o.cycle = num(flags.cycle);
+    if (flags.ease != null) o.ease = easeArg(flags.ease);
+    const r = (await op(o)).results[0];
+    out(`${r.id}: pose key at ${r.t}s (${r.poses} pose keys)`);
+  },
+  // A cutout's pictures from other sides: canvas views <id> back.png@180 left.png@90 (an image file or a file
+  // already in cutouts/), or "none" to clear them.
+  async views({ pos }) {
+    if (!pos[0] || !pos[1]) throw new Error('usage: canvas views <id> <image>@<angle> ... | none   (angle: the side it shows, 90 its left, -90 its right, 180 its back)');
+    if (pos[1] === 'none') { await op({ op: 'update', id: pos[0], views: null }); return out(`${pos[0]}: one picture, the front`); }
+    const views = [];
+    for (const v of pos.slice(1)) {
+      const m = String(v).match(/^(.+)@(-?[0-9.]+)$/);
+      if (!m) throw new Error(`"${v}" is not <image>@<angle> (e.g. back.png@180)`);
+      if (fs.existsSync(m[1])) { const up = await uploadCutout(path.resolve(m[1])); views.push({ file: up.file, angle: num(m[2]), aspect: up.aspect }); continue; }
+      const doc = (await api('GET', '/api/doc')).doc;
+      const known = [doc.objects.flatMap((o) => (o.type === 'cutout' ? [{ file: o.params.file, aspect: o.params.aspect }, ...(o.params.views || [])] : []))].flat().find((x) => x.file === m[1]);
+      if (!known) throw new Error(`no image ${m[1]} (give a path, or a file already in cutouts/)`);
+      views.push({ file: known.file, angle: num(m[2]), aspect: known.aspect });
+    }
+    await op({ op: 'update', id: pos[0], views });
+    out(`${pos[0]}: front + ${views.map((v) => `${v.file} @ ${v.angle}°`).join(', ')}`);
+  },
+  async 'pose-rm'({ pos, flags }) {
+    const r = (await op({ op: 'pose.remove', id: pos[0], t: flags.t != null ? num(flags.t) : undefined })).results[0];
+    out(`${r.id}: ${r.poses} pose keys left`);
   },
   async 'okey-rm'({ pos, flags }) {
     if (!pos[0]) throw new Error('usage: canvas okey-rm <id> [--t 2]');
