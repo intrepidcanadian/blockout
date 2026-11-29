@@ -315,14 +315,16 @@ async function playerViews(f, info) {
   const body = [info, ...info.siblings].filter((c) => c.view?.startsWith('body') && c.angle != null)
     .sort((a, b) => a.view.localeCompare(b.view, undefined, { numeric: true })); // sheet order: the first of a side wins
   const front = body.find((c) => c.angle === 0) ?? info;
-  const seen = new Set([front.angle]), views = [];
+  const seen = new Set([front.angle]), views = [], skipped = [];
   for (const c of body) {
     if (c === front || seen.has(c.angle) || !fs.existsSync(c.path ?? f)) continue;
+    // a view cut off at the waist would be stretched to the full height on the card: leave it out
+    if (front.height && c.height && c.height < front.height * 0.85) { skipped.push(path.basename(c.path ?? f)); continue; }
     seen.add(c.angle);
     const up = await uploadCutout(c.path ?? f);
     views.push({ file: up.file, angle: c.angle, aspect: up.aspect, from: path.basename(c.path ?? f) });
   }
-  return views.length ? { front, views } : null;
+  return views.length ? { front, views, skipped } : null;
 }
 
 async function importCutouts(target, allFlags) {
@@ -355,7 +357,8 @@ async function importCutouts(target, allFlags) {
       ...(info?.kind ? { note: `${info.kind}${info.view ? ` ${info.view}` : ''} from ${path.basename(info.source || f)}` } : {}) });
     x += w / 2 + 0.5;
     lines.push(`${path.basename(f)} → cutouts/${up.file} (${up.width}×${up.height}px, ${h} m tall${info?.height == null && fields.h == null ? ', height not measured: set it with --h' : ''}${info?.lift ? `, ${info.lift} m up` : ''})`
-      + (sides ? `\n  turns with the camera: front + ${sides.views.map((v) => `${v.from} @ ${v.angle}°`).join(', ')}` : ''));
+      + (sides ? `\n  turns with the camera: front + ${sides.views.map((v) => `${v.from} @ ${v.angle}°`).join(', ')}` : '')
+      + (sides?.skipped.length ? `\n  left out (cut off at the waist): ${sides.skipped.join(', ')}` : ''));
   }
   const r = await op(ops, files.length > 1 ? `import ${files.length} cutouts` : 'import cutout');
   out(r.results.map((x, i) => `${x.id}: ${lines[i]}`).join('\n'));
